@@ -1,0 +1,6 @@
+{
+  "name": "Sound Lab Beats",
+  "description": "Plataforma digital profesional para descubrir, comprar y vender beats, letras, canciones completas y servicios musicales personalizados.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
