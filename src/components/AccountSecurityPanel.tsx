@@ -9,6 +9,7 @@ import {
   Lock,
   LogOut,
   Mail,
+  Monitor,
   Phone,
   QrCode,
   RefreshCw,
@@ -17,7 +18,12 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import type { TwoFactorMethod, UserAccount, VendorProfile } from '../types';
+import type {
+  AuthorizedSession,
+  TwoFactorMethod,
+  UserAccount,
+  VendorProfile,
+} from '../types';
 import { apiFetch, setAuthToken } from '../utils/api';
 import { resolveClientCommercialPrivileges } from '../utils/privileges';
 import { ArtistBadge } from './ArtistBadge';
@@ -58,6 +64,8 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
     smsProvider: 'twilio',
   });
   const [recoveryCodesRemaining, setRecoveryCodesRemaining] = useState<number>(0);
+  const [sessions, setSessions] = useState<AuthorizedSession[]>([]);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -114,9 +122,11 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
         user: UserAccount;
         capabilities: { emailConfigured: boolean; smsConfigured: boolean; smsProvider: string };
         recoveryCodesRemaining: number;
+        sessions?: AuthorizedSession[];
       }>('/api/account/security/overview');
       setCapabilities(res.capabilities);
       setRecoveryCodesRemaining(res.recoveryCodesRemaining || 0);
+      setSessions(res.sessions || []);
       onUserUpdated(res.user);
     } catch {
       // Ignore transient error
@@ -375,6 +385,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
       setNewPassword('');
       setConfirmPassword('');
       flash(true, res.message);
+      void loadOverview();
     } catch (err) {
       flash(false, err instanceof Error ? err.message : 'Error cambiando la contraseña.');
     } finally {
@@ -391,6 +402,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
         ok: boolean;
         token: string;
         user: UserAccount;
+        sessions?: AuthorizedSession[];
         message: string;
       }>('/api/account/security/sessions/revoke', {
         method: 'POST',
@@ -398,12 +410,41 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
       });
       setAuthToken(res.token);
       onUserUpdated(res.user);
+      if (res.sessions) {
+        setSessions(res.sessions);
+      } else {
+        void loadOverview();
+      }
       setSessionPassword('');
       flash(true, res.message);
     } catch (err) {
       flash(false, err instanceof Error ? err.message : 'No se pudieron cerrar las sesiones.');
     } finally {
       setPasswordBusy(false);
+    }
+  };
+
+  const handleRevokeSingleSession = async (sessionId: string) => {
+    setRevokingSessionId(sessionId);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        sessions?: AuthorizedSession[];
+        message: string;
+      }>(`/api/account/security/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      });
+      if (res.sessions) {
+        setSessions(res.sessions);
+      } else {
+        setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      }
+      flash(true, res.message);
+    } catch (err) {
+      flash(false, err instanceof Error ? err.message : 'No se pudo cerrar esa sesión.');
+    } finally {
+      setRevokingSessionId(null);
     }
   };
 
@@ -604,7 +645,9 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                 {privileges.effectivePlanTier}
               </span>
               <span className="block text-[11px] text-[#60A5FA]">
-                {privileges.isOfficialCollaborator
+                {privileges.isRubyBadge
+                  ? 'Insignia RUBÍ · Básico + Pro + Enterprise (0% comisión)'
+                  : privileges.isOfficialCollaborator
                   ? 'Colaborador de Sound Lab Beats (0% comisión)'
                   : privileges.privilegeSource === 'manual_badge'
                   ? 'Desbloqueado por insignia del Owner'
@@ -630,7 +673,9 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                 {privileges.unlockedTiers.join(' · ')}
               </span>
               <span className="block text-[11px] text-[#94A3B8]">
-                {privileges.isOfficialCollaborator
+                {privileges.isRubyBadge
+                  ? 'Categoría especial RUBÍ activa sin cobro adicional'
+                  : privileges.isOfficialCollaborator
                   ? 'Estatus oficial de Colaborador activo'
                   : 'Acceso comercial habilitado'}
               </span>
@@ -720,6 +765,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                     <form onSubmit={handleRequestEmailChange} className="space-y-2.5">
                       <input
                         type="email"
+                        autoComplete="email"
                         required
                         value={newEmailInput}
                         onChange={(e) => setNewEmailInput(e.target.value)}
@@ -728,6 +774,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                       />
                       <input
                         type="password"
+                        autoComplete="current-password"
                         required
                         value={changeEmailPassword}
                         onChange={(e) => setChangeEmailPassword(e.target.value)}
@@ -817,6 +864,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                   </select>
                   <input
                     type="tel"
+                    autoComplete="tel-national"
                     value={phoneNumber}
                     onChange={(e) => setPhoneNumber(e.target.value)}
                     placeholder="300 000 0000"
@@ -886,6 +934,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                           </select>
                           <input
                             type="tel"
+                            autoComplete="tel-national"
                             required
                             value={phoneNumber}
                             onChange={(e) => setPhoneNumber(e.target.value)}
@@ -895,6 +944,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                         </div>
                         <input
                           type="password"
+                          autoComplete="current-password"
                           required
                           value={phoneChangePassword}
                           onChange={(e) => setPhoneChangePassword(e.target.value)}
@@ -949,6 +999,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
             </div>
             <input
               type="password"
+              autoComplete="current-password"
               required
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
@@ -958,6 +1009,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <input
                 type="password"
+                autoComplete="new-password"
                 required
                 minLength={currentUser.role === 'OWNER' ? 10 : 8}
                 value={newPassword}
@@ -967,6 +1019,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
               />
               <input
                 type="password"
+                autoComplete="new-password"
                 required
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
@@ -1010,6 +1063,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
             <div className="space-y-2.5">
               <input
                 type="password"
+                autoComplete="current-password"
                 required
                 value={sessionPassword}
                 onChange={(e) => setSessionPassword(e.target.value)}
@@ -1026,6 +1080,81 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
               </button>
             </div>
           </form>
+        </div>
+
+        {/* Authorized Devices & Active Sessions */}
+        <div className="rounded-xl border border-white/[0.08] bg-[#0D0D14] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Monitor className="h-4 w-4 text-[#A78BFA]" aria-hidden="true" />
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Dispositivos y sesiones autorizadas ({sessions.length})
+                </h3>
+                <p className="text-[11px] text-[#94A3B8]">
+                  Supervisa los navegadores o equipos con sesión iniciada y cierra el acceso de cualquier dispositivo individual.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadOverview()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-white/10 px-2.5 text-[11px] text-[#CBD5E1] hover:border-[#7C3AED] hover:text-white cursor-pointer"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              <span>Actualizar</span>
+            </button>
+          </div>
+
+          {sessions.length === 0 ? (
+            <p className="text-xs text-[#94A3B8]">
+              Tu sesión actual es la única registrada hasta el momento.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/[0.06]">
+              {sessions.map((ses) => (
+                <div
+                  key={ses.id}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-medium text-white">
+                        {ses.deviceName}
+                      </span>
+                      {ses.current ? (
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                          Sesión actual
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-[#94A3B8]">
+                          Otro dispositivo
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] font-mono truncate">
+                      IP: {ses.ip} · Última actividad:{' '}
+                      {ses.lastActiveAt.replace('T', ' ').slice(0, 16)} UTC
+                    </p>
+                  </div>
+
+                  {!ses.current && (
+                    <button
+                      type="button"
+                      disabled={revokingSessionId === ses.id}
+                      onClick={() => void handleRevokeSingleSession(ses.id)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer shrink-0"
+                    >
+                      <LogOut className="h-3 w-3" aria-hidden="true" />
+                      <span>
+                        {revokingSessionId === ses.id ? 'Cerrando...' : 'Cerrar sesión'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Two-Factor Authentication (Optional for ALL users) */}
@@ -1222,6 +1351,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                 </div>
                 <input
                   type="password"
+                  autoComplete="current-password"
                   required
                   value={regenPassword}
                   onChange={(e) => setRegenPassword(e.target.value)}
@@ -1262,6 +1392,7 @@ export const AccountSecurityPanel: React.FC<AccountSecurityPanelProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
                     type="password"
+                    autoComplete="current-password"
                     required
                     value={disablePassword}
                     onChange={(e) => setDisablePassword(e.target.value)}

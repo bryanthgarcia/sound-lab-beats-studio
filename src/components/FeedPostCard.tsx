@@ -5,11 +5,16 @@ import {
   CornerDownRight,
   Disc3,
   Edit3,
+  Film,
   Flag,
-  Heart,
+  Loader2,
+  Maximize2,
   MessageCircle,
+  Music,
   Pause,
   Play,
+  RotateCcw,
+  RotateCw,
   Send,
   Share2,
   Trash2,
@@ -25,8 +30,15 @@ import type {
   UserAccount,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import {
+  getPreferredMediaMuted,
+  getPreferredMediaVolume,
+  setPreferredMediaMuted,
+  setPreferredMediaVolume,
+} from '../utils/audioEngine';
 import { getTranslations } from '../utils/i18n';
 import { ArtistBadge } from './ArtistBadge';
+import { MusicNotesBurst, BurstEvent, createBurstEvent } from './MusicNotesBurst';
 
 interface FeedPostCardProps {
   post: FeedPostView;
@@ -39,6 +51,7 @@ interface FeedPostCardProps {
   onPostUpdated: (updated: FeedPostView) => void;
   onPostDeleted: (postId: string) => void;
   onToast?: (msg: string) => void;
+  onOpenReelsModal?: (postId: string) => void;
   highlight?: boolean;
   compactProfileMode?: boolean;
 }
@@ -83,6 +96,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   onPostUpdated,
   onPostDeleted,
   onToast,
+  onOpenReelsModal,
   highlight = false,
   compactProfileMode = false,
 }) => {
@@ -91,9 +105,27 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
   const audioRef = useRef<HTMLAudioElement>(null);
 
   const [isPlayingMedia, setIsPlayingMedia] = useState(false);
+  const [isBufferingMedia, setIsBufferingMedia] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
   const [mediaCurrentSec, setMediaCurrentSec] = useState(0);
   const [mediaDurationSec, setMediaDurationSec] = useState(post.durationSec || 0);
-  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(() => getPreferredMediaVolume(0.8));
+  const [isMuted, setIsMuted] = useState(() => getPreferredMediaMuted(false));
+  const mediaRetryCountRef = useRef(0);
+
+  // Musical notes burst animation on double/triple tap (NO HEARTS)
+  const [bursts, setBursts] = useState<BurstEvent[]>([]);
+  const lastTapTimeRef = useRef<number>(0);
+  const singleTapTimerRef = useRef<number | null>(null);
+  const isHolding2XRef = useRef<boolean>(false);
+  const viewRecordedRef = useRef<boolean>(false);
+
+  // 2X Speed on lateral hold state
+  const [isSpeed2X, setIsSpeed2X] = useState(false);
+  const holdTimerRef = useRef<number | null>(null);
+  const pressStartXRef = useRef<number>(0);
+  const pressStartYRef = useRef<number>(0);
+  const isHoldingLeftOrRightRef = useRef(false);
 
   // Interactions
   const [likeBusy, setLikeBusy] = useState(false);
@@ -139,18 +171,81 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
     }
   }, [isActivePlayback]);
 
+  useEffect(() => {
+    mediaRetryCountRef.current = 0;
+    setMediaError(null);
+  }, [post.mediaUrl]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (vid) {
+      vid.setAttribute('webkit-playsinline', 'true');
+      vid.setAttribute('x5-playsinline', 'true');
+    }
+  }, [post.mediaUrl, post.processingStatus, mediaError]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.volume = volume;
+      audioRef.current.muted = isMuted || volume === 0;
+    }
+    if (videoRef.current) {
+      videoRef.current.volume = volume;
+      videoRef.current.muted = isMuted || volume === 0;
+    }
+  }, [volume, isMuted]);
+
   const toggleAudioPlay = () => {
     const audio = audioRef.current;
     if (!audio) return;
+    setMediaError(null);
     if (!audio.paused) {
       audio.pause();
       setIsPlayingMedia(false);
     } else {
       onStartPlayback(post.id);
-      audio.play().catch(() => {
+      audio.volume = volume;
+      audio.muted = isMuted || volume === 0;
+      audio.play().catch((err) => {
         setIsPlayingMedia(false);
+        if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') {
+          return;
+        }
+        setMediaError('No fue posible reproducir este audio.');
       });
       setIsPlayingMedia(true);
+    }
+  };
+
+  const skipAudioBy = (deltaSec: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : mediaDurationSec;
+    const next = dur > 0 ? Math.max(0, Math.min(dur, audio.currentTime + deltaSec)) : Math.max(0, audio.currentTime + deltaSec);
+    audio.currentTime = next;
+    setMediaCurrentSec(next);
+  };
+
+  const handleCardVolumeChange = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    setVolume(clamped);
+    setPreferredMediaVolume(clamped);
+    if (clamped > 0 && isMuted) {
+      setIsMuted(false);
+      setPreferredMediaMuted(false);
+    } else if (clamped === 0) {
+      setIsMuted(true);
+      setPreferredMediaMuted(true);
+    }
+  };
+
+  const handleCardToggleMute = () => {
+    const nextMuted = !(isMuted || volume === 0);
+    setIsMuted(nextMuted);
+    setPreferredMediaMuted(nextMuted);
+    if (!nextMuted && volume === 0) {
+      setVolume(0.8);
+      setPreferredMediaVolume(0.8);
     }
   };
 
@@ -173,6 +268,88 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
       });
     } finally {
       setLikeBusy(false);
+    }
+  };
+
+  const handleForceLike = async () => {
+    if (!currentUser) {
+      onOpenAuth();
+      return;
+    }
+    try {
+      const res = await apiFetch<{ likedByMe: boolean; likesCount: number }>(
+        `/api/feed/${encodeURIComponent(post.id)}/like`,
+        { method: 'POST', body: JSON.stringify({ forceLike: true }) }
+      );
+      onPostUpdated({
+        ...post,
+        likedByMe: res.likedByMe,
+        likesCount: res.likesCount,
+      });
+    } catch {
+      // quiet
+    }
+  };
+
+  const handleVideoTouchOrClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const targetEl = e.target as HTMLElement;
+    if (targetEl.closest('button') || targetEl.closest('input') || targetEl.closest('a')) {
+      return;
+    }
+
+    const now = Date.now();
+    const timeSinceLastTap = now - lastTapTimeRef.current;
+    const rect = e.currentTarget.getBoundingClientRect();
+
+    if (timeSinceLastTap < 300 || e.detail === 2 || e.detail === 3) {
+      if (singleTapTimerRef.current) {
+        window.clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
+      lastTapTimeRef.current = now;
+
+      // Pure musical notes burst (♪, ♫, ♬, 🎵)
+      const burst = createBurstEvent(e.clientX, e.clientY, rect);
+      setBursts((prev) => [...prev.slice(-8), burst]);
+
+      handleForceLike();
+      return;
+    }
+
+    lastTapTimeRef.current = now;
+  };
+
+  const handleVideoPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const targetEl = e.target as HTMLElement;
+    if (targetEl.closest('button') || targetEl.closest('input') || targetEl.closest('a')) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const isLateral = x < rect.width * 0.28 || x > rect.width * 0.72;
+    if (!isLateral) return;
+
+    if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = window.setTimeout(() => {
+      isHolding2XRef.current = true;
+      if (videoRef.current) {
+        videoRef.current.playbackRate = 2.0;
+        setIsSpeed2X(true);
+      }
+    }, 320);
+  };
+
+  const handleVideoPointerUp = () => {
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (isHolding2XRef.current) {
+      window.setTimeout(() => {
+        isHolding2XRef.current = false;
+      }, 60);
+      if (videoRef.current) {
+        videoRef.current.playbackRate = 1.0;
+        setIsSpeed2X(false);
+      }
     }
   };
 
@@ -540,47 +717,231 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
 
       {/* Media Section (Video Reel OR Integrated Audio Track Player) */}
       {post.mediaType === 'video' ? (
-        <div className="relative bg-black/95 flex items-center justify-center border-y border-white/[0.06]">
-          <video
-            ref={videoRef}
-            src={post.mediaUrl}
-            poster={post.coverUrl}
-            controls
-            playsInline
-            preload="metadata"
-            onPlay={() => {
-              onStartPlayback(post.id);
-              setIsPlayingMedia(true);
-            }}
-            onPause={() => setIsPlayingMedia(false)}
-            onEnded={() => setIsPlayingMedia(false)}
-            className={`w-full object-contain bg-black ${
-              compactProfileMode ? 'max-h-[360px]' : 'max-h-[540px]'
-            }`}
-          />
-        </div>
+        post.processingStatus === 'processing' ? (
+          <div className="relative bg-[#0B0B12] border-y border-white/[0.06] p-8 flex flex-col items-center justify-center text-center space-y-3 min-h-[260px]">
+            {post.coverUrl && (
+              <img
+                src={post.coverUrl}
+                alt={post.title || post.authorAlias}
+                referrerPolicy="no-referrer"
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20 blur-md"
+              />
+            )}
+            <div className="relative z-10 flex h-12 w-12 items-center justify-center rounded-full border border-[#7C3AED]/45 bg-[#7C3AED]/15">
+              <Loader2 className="h-6 w-6 animate-spin text-[#A78BFA]" />
+            </div>
+            <div className="relative z-10 space-y-1 max-w-sm">
+              <p className="font-display text-sm font-semibold text-white">
+                Optimizando video a MP4 HD (H.264 / AAC)
+              </p>
+              <p className="text-xs text-[#CBD5E1]">
+                {post.processingStage || 'Procesando video para reproducción rápida sin pérdida de nitidez...'}
+              </p>
+            </div>
+            <div className="relative z-10 w-full max-w-xs space-y-1">
+              <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#7C3AED] to-[#60A5FA] transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.max(5, post.processingProgress || 10))}%` }}
+                />
+              </div>
+              <p className="font-mono text-[11px] text-[#A78BFA] tabular-nums">
+                {post.processingProgress || 0}% · Estará listo automáticamente aquí
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div
+            onClick={handleVideoTouchOrClick}
+            onPointerDown={handleVideoPointerDown}
+            onPointerUp={handleVideoPointerUp}
+            onPointerCancel={handleVideoPointerUp}
+            onPointerLeave={handleVideoPointerUp}
+            className="relative bg-black/95 flex items-center justify-center border-y border-white/[0.06] group cursor-pointer"
+          >
+            {/* Animated Musical Notes Burst (NO HEARTS) */}
+            <MusicNotesBurst
+              bursts={bursts}
+              onBurstComplete={(id) => setBursts((prev) => prev.filter((b) => b.id !== id))}
+            />
+
+            {/* 2X Speed Badge Indicator */}
+            {isSpeed2X && (
+              <div className="absolute top-3 left-3 z-30 inline-flex items-center gap-1.5 rounded-full bg-[#7C3AED] px-3 py-1 text-xs font-bold text-white shadow-lg animate-pulse">
+                <span>2X · Velocidad Rápida</span>
+              </div>
+            )}
+
+            {mediaError ? (
+              <div className="flex flex-col items-center justify-center gap-3 py-12 px-6 text-center">
+                <p className="text-xs sm:text-sm text-rose-200">{mediaError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    mediaRetryCountRef.current = 0;
+                    setMediaError(null);
+                    window.setTimeout(() => {
+                      const vid = videoRef.current;
+                      if (vid) {
+                        vid.load();
+                        vid.play().catch(() => {});
+                      }
+                    }, 50);
+                  }}
+                  className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#7C3AED] px-4 text-xs font-semibold text-white hover:bg-[#6D28D9] cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Reintentar video</span>
+                </button>
+              </div>
+            ) : (
+              <video
+                key={post.mediaUrl}
+                ref={videoRef}
+                src={post.mediaUrl}
+                poster={post.coverUrl}
+                controls
+                playsInline
+                preload="metadata"
+                onLoadedMetadata={(e) => {
+                  e.currentTarget.volume = volume;
+                  e.currentTarget.muted = isMuted || volume === 0;
+                }}
+                onVolumeChange={(e) => {
+                  const vid = e.currentTarget;
+                  setVolume(vid.volume);
+                  setIsMuted(vid.muted || vid.volume === 0);
+                  setPreferredMediaVolume(vid.volume);
+                  setPreferredMediaMuted(vid.muted || vid.volume === 0);
+                }}
+                onPlay={() => {
+                  onStartPlayback(post.id);
+                  mediaRetryCountRef.current = 0;
+                  setMediaError(null);
+                  setIsPlayingMedia(true);
+                  if (!viewRecordedRef.current) {
+                    viewRecordedRef.current = true;
+                    apiFetch<{ viewsCount: number }>(`/api/feed/${encodeURIComponent(post.id)}/view`, { method: 'POST' })
+                      .then((res) => {
+                        if (res && typeof res.viewsCount === 'number') {
+                          onPostUpdated({ ...post, viewsCount: res.viewsCount });
+                        }
+                      })
+                      .catch(() => {});
+                  }
+                }}
+                onPause={() => setIsPlayingMedia(false)}
+                onEnded={() => setIsPlayingMedia(false)}
+                onError={(e) => {
+                  const vid = e.currentTarget;
+                  const errCode = vid.error?.code;
+                  if (errCode === 1) {
+                    // MEDIA_ERR_ABORTED (transient abort during src swap or navigation)
+                    return;
+                  }
+                  if (errCode === 2 && mediaRetryCountRef.current < 1) {
+                    mediaRetryCountRef.current += 1;
+                    window.setTimeout(() => {
+                      if (videoRef.current === vid) {
+                        vid.load();
+                      }
+                    }, 450);
+                    return;
+                  }
+                  setIsPlayingMedia(false);
+                  const msg =
+                    errCode === 2
+                      ? 'Error de red al cargar el video. Verifica tu conexión e inténtalo de nuevo.'
+                      : errCode === 3
+                      ? 'Error al decodificar este video en el dispositivo.'
+                      : errCode === 4
+                      ? 'Este formato de video no es compatible con tu navegador.'
+                      : 'No fue posible reproducir este video.';
+                  setMediaError(msg);
+                }}
+                className={`w-full object-contain bg-black ${
+                  compactProfileMode ? 'max-h-[360px]' : 'max-h-[540px]'
+                }`}
+              />
+            )}
+            {onOpenReelsModal && !mediaError && (
+              <button
+                type="button"
+                onClick={() => onOpenReelsModal(post.id)}
+                className="absolute top-3 right-3 z-20 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-black/65 px-2.5 py-1.5 text-[11px] font-medium text-white backdrop-blur-md hover:border-[#A78BFA] hover:bg-black/85 transition-colors cursor-pointer"
+              >
+                <Film className="h-3.5 w-3.5 text-[#A78BFA]" />
+                <span>Ver en Reels</span>
+                <Maximize2 className="h-3 w-3 text-white/70" />
+              </button>
+            )}
+          </div>
+        )
       ) : (
         <div className="mx-4 sm:mx-5 my-3 rounded-xl border border-white/10 bg-gradient-to-br from-[#171429] via-[#12131F] to-[#0D0D14] p-4 space-y-3">
           <audio
+            key={post.mediaUrl}
             ref={audioRef}
             src={post.mediaUrl}
             preload="metadata"
-            muted={isMuted}
+            muted={isMuted || volume === 0}
             onLoadedMetadata={(e) => {
-              const dur = (e.currentTarget as HTMLAudioElement).duration;
+              const audio = e.currentTarget;
+              audio.volume = volume;
+              audio.muted = isMuted || volume === 0;
+              if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                setMediaDurationSec(audio.duration);
+              }
+            }}
+            onDurationChange={(e) => {
+              const dur = e.currentTarget.duration;
               if (Number.isFinite(dur) && dur > 0) setMediaDurationSec(dur);
             }}
             onTimeUpdate={(e) => {
-              setMediaCurrentSec((e.currentTarget as HTMLAudioElement).currentTime);
+              setMediaCurrentSec(e.currentTarget.currentTime);
             }}
+            onWaiting={() => setIsBufferingMedia(true)}
+            onCanPlay={() => setIsBufferingMedia(false)}
             onPlay={() => {
               onStartPlayback(post.id);
+              mediaRetryCountRef.current = 0;
+              setMediaError(null);
+              setIsBufferingMedia(false);
               setIsPlayingMedia(true);
             }}
-            onPause={() => setIsPlayingMedia(false)}
+            onPause={() => {
+              setIsBufferingMedia(false);
+              setIsPlayingMedia(false);
+            }}
             onEnded={() => {
+              setIsBufferingMedia(false);
               setIsPlayingMedia(false);
               setMediaCurrentSec(0);
+            }}
+            onError={(e) => {
+              const audio = e.currentTarget;
+              const errCode = audio.error?.code;
+              if (errCode === 1) return;
+              if (errCode === 2 && mediaRetryCountRef.current < 1) {
+                mediaRetryCountRef.current += 1;
+                window.setTimeout(() => {
+                  if (audioRef.current === audio) {
+                    audio.load();
+                  }
+                }, 450);
+                return;
+              }
+              setIsBufferingMedia(false);
+              setIsPlayingMedia(false);
+              const msg =
+                errCode === 2
+                  ? 'Error de red al cargar este audio.'
+                  : errCode === 3
+                  ? 'Error al decodificar este archivo de audio.'
+                  : errCode === 4
+                  ? 'Formato de audio no compatible con este navegador.'
+                  : 'No fue posible cargar este archivo de audio.';
+              setMediaError(msg);
             }}
           />
 
@@ -600,21 +961,26 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               )}
             </div>
 
-            <div className="min-w-0 flex-1 space-y-1">
+            <div className="min-w-0 flex-1 space-y-1.5">
               <p className="truncate font-display text-sm sm:text-base font-semibold text-white">
                 {post.title || `${post.categoryTag} · ${post.authorAlias}`}
               </p>
               <p className="truncate text-xs text-[#94A3B8]">
                 {post.authorAlias} · {post.categoryTag}
               </p>
-              <div className="flex items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <button
                   type="button"
                   onClick={toggleAudioPlay}
                   aria-label={isPlayingMedia ? 'Pausar audio' : 'Reproducir audio'}
                   className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#7C3AED] px-3.5 text-xs font-semibold text-white hover:bg-[#6D28D9] transition-colors cursor-pointer"
                 >
-                  {isPlayingMedia ? (
+                  {isBufferingMedia ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Cargando...</span>
+                    </>
+                  ) : isPlayingMedia ? (
                     <>
                       <Pause className="h-3.5 w-3.5" />
                       <span>Pausar</span>
@@ -626,17 +992,73 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
                     </>
                   )}
                 </button>
+
                 <button
                   type="button"
-                  onClick={() => setIsMuted((m) => !m)}
-                  aria-label={isMuted ? 'Activar sonido' : 'Silenciar'}
+                  onClick={() => skipAudioBy(-10)}
+                  aria-label="Retroceder 10 segundos"
+                  title="-10s"
                   className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#191926] text-[#CBD5E1] hover:text-white cursor-pointer"
                 >
-                  {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                  <RotateCcw className="h-3.5 w-3.5" />
                 </button>
+                <button
+                  type="button"
+                  onClick={() => skipAudioBy(10)}
+                  aria-label="Adelantar 10 segundos"
+                  title="+10s"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#191926] text-[#CBD5E1] hover:text-white cursor-pointer"
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                </button>
+
+                <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#191926] px-2 h-9">
+                  <button
+                    type="button"
+                    onClick={handleCardToggleMute}
+                    aria-label={isMuted || volume === 0 ? 'Activar sonido' : 'Silenciar'}
+                    className="inline-flex items-center justify-center text-[#CBD5E1] hover:text-white cursor-pointer"
+                  >
+                    {isMuted || volume === 0 ? (
+                      <VolumeX className="h-4 w-4 text-amber-300" />
+                    ) : (
+                      <Volume2 className="h-4 w-4" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={isMuted ? 0 : volume}
+                    onChange={(e) => handleCardVolumeChange(parseFloat(e.target.value))}
+                    aria-label="Volumen de audio"
+                    className="w-16 sm:w-20 accent-[#7C3AED] cursor-pointer"
+                  />
+                </div>
               </div>
             </div>
           </div>
+
+          {mediaError && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              <span>{mediaError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMediaError(null);
+                  const audio = audioRef.current;
+                  if (audio) {
+                    audio.load();
+                    audio.play().catch(() => {});
+                  }
+                }}
+                className="underline font-medium hover:text-white cursor-pointer"
+              >
+                Reintentar
+              </button>
+            </div>
+          )}
 
           {/* Interactive Audio Scrubber */}
           <div className="space-y-1">
@@ -644,7 +1066,7 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
               type="range"
               min={0}
               max={mediaDurationSec || 100}
-              step={0.5}
+              step={0.25}
               value={mediaCurrentSec}
               aria-label="Progreso de reproducción"
               onChange={(e) => {
@@ -673,16 +1095,16 @@ export const FeedPostCard: React.FC<FeedPostCardProps> = ({
             onClick={handleToggleLike}
             className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer ${
               post.likedByMe
-                ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
-                : 'border-white/10 bg-[#161622] text-[#CBD5E1] hover:border-rose-400/40 hover:text-white'
+                ? 'border-[#7C3AED]/50 bg-[#7C3AED]/15 text-[#A78BFA]'
+                : 'border-white/10 bg-[#161622] text-[#CBD5E1] hover:border-[#7C3AED]/40 hover:text-white'
             }`}
           >
-            <Heart
-              className={`h-4 w-4 ${post.likedByMe ? 'fill-rose-400 text-rose-400' : ''}`}
+            <Music
+              className={`h-4 w-4 ${post.likedByMe ? 'text-[#A78BFA] fill-[#A78BFA]' : ''}`}
               aria-hidden="true"
             />
             <span className="font-mono tabular-nums">{post.likesCount}</span>
-            <span className="hidden sm:inline">{t.feed.like}</span>
+            <span className="hidden sm:inline">Me gusta</span>
           </button>
 
           <button

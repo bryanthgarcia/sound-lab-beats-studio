@@ -38,6 +38,7 @@ interface BadgeOptionItem {
     | 'pro'
     | 'enterprise'
     | 'collaborator'
+    | 'ruby'
     | 'owner'
     | 'auto';
 }
@@ -107,6 +108,14 @@ export const BadgeManagerModal: React.FC<BadgeManagerModalProps> = ({
       description:
         'Sello circular esmeralda exclusivo para aliados y colaboradores autorizados. Desbloquea BASIC, PRO y ENTERPRISE con 0% comisión sin costo (no comprable).',
       previewTier: 'collaborator',
+    },
+    {
+      value: 'ruby' as ManualBadgeTier,
+      title: 'RUBÍ – Categoría Especial y Administrador',
+      category: 'Todos los beneficios (Básico + Pro + Enterprise) · 0% comisión',
+      description:
+        'Sello circular rojo rubí brillante. Otorga automáticamente todos los beneficios de los planes BÁSICO, PRO y ENTERPRISE con 0% comisión sin contratación adicional, y acceso al Panel Administrativo (sin acceso a funciones exclusivas del propietario OWNER).',
+      previewTier: 'ruby' as const,
     },
     ...(targetUser.role === 'OWNER'
       ? [

@@ -42,6 +42,7 @@ export function getManualBadgeGrantedTier(
   const normalized = String(manualBadgeTier || '').toLowerCase();
   switch (normalized) {
     case 'owner':
+    case 'ruby':
     case 'collaborator':
     case 'enterprise':
       return 'ENTERPRISE';
@@ -69,6 +70,7 @@ export function resolveCommercialPrivileges(params: {
   const manualNorm = params.manualBadgeTier
     ? String(params.manualBadgeTier).toLowerCase()
     : null;
+  const isRubyBadge = !isOwner && manualNorm === 'ruby';
   const isOfficialCollaborator = !isOwner && manualNorm === 'collaborator';
 
   const paidPlanTier = normalizeSellerPlanTier(
@@ -81,7 +83,20 @@ export function resolveCommercialPrivileges(params: {
       paidPlanTier: 'ENTERPRISE',
       unlockedTiers: ['FREE', 'BASIC', 'PRO', 'ENTERPRISE'],
       isOfficialCollaborator: false,
+      isRubyBadge: false,
       privilegeSource: 'owner',
+      commissionRate: 0,
+    };
+  }
+
+  if (isRubyBadge) {
+    return {
+      effectivePlanTier: 'ENTERPRISE',
+      paidPlanTier,
+      unlockedTiers: ['FREE', 'BASIC', 'PRO', 'ENTERPRISE'],
+      isOfficialCollaborator: false,
+      isRubyBadge: true,
+      privilegeSource: 'ruby',
       commissionRate: 0,
     };
   }
@@ -92,6 +107,7 @@ export function resolveCommercialPrivileges(params: {
       paidPlanTier,
       unlockedTiers: ['FREE', 'BASIC', 'PRO', 'ENTERPRISE'],
       isOfficialCollaborator: true,
+      isRubyBadge: false,
       privilegeSource: 'collaborator',
       commissionRate: 0,
     };

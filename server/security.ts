@@ -1,12 +1,33 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
+import fs from 'node:fs';
+
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedSessionSecret: string | null = null;
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : EPHEMERAL_FALLBACK_SECRET;
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  if (cachedSessionSecret) return cachedSessionSecret;
+  const keyPath = path.resolve(process.cwd(), 'data', 'session.key');
+  try {
+    if (fs.existsSync(keyPath)) {
+      const stored = fs.readFileSync(keyPath, 'utf8').trim();
+      if (stored.length >= 32) {
+        cachedSessionSecret = stored;
+        return cachedSessionSecret;
+      }
+    }
+    const fresh = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(keyPath, fresh, { mode: 0o600 });
+    cachedSessionSecret = fresh;
+    return cachedSessionSecret;
+  } catch {
+    cachedSessionSecret = EPHEMERAL_FALLBACK_SECRET;
+    return cachedSessionSecret;
+  }
 }
 
 export interface TokenPayload {
@@ -14,7 +35,41 @@ export interface TokenPayload {
   role: string;
   jti?: string;
   tv?: number;
+  sid?: string;
   exp: number;
+}
+
+export function getSessionTtlMs(role: string): number {
+  return role === 'OWNER' ? 1000 * 60 * 60 * 24 : 1000 * 60 * 60 * 24 * 7;
+}
+
+export function shouldRefreshSessionToken(payload: TokenPayload): boolean {
+  const ttlMs = getSessionTtlMs(payload.role);
+  const remaining = payload.exp - Date.now();
+  return remaining > 0 && remaining < Math.floor(ttlMs * 0.5);
+}
+
+export function parseDeviceSummary(userAgent: string | undefined): string {
+  const ua = (userAgent || '').trim();
+  if (!ua) return 'Navegador o dispositivo web';
+
+  let browser = 'Navegador web';
+  if (/Edg\//i.test(ua)) browser = 'Microsoft Edge';
+  else if (/OPR\/|Opera/i.test(ua)) browser = 'Opera';
+  else if (/Chrome\//i.test(ua) && !/Chromium/i.test(ua)) browser = 'Google Chrome';
+  else if (/Firefox\//i.test(ua)) browser = 'Mozilla Firefox';
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = 'Safari';
+  else if (/curl\//i.test(ua)) browser = 'Cliente HTTP';
+
+  let os = '';
+  if (/iPhone/i.test(ua)) os = 'iPhone (iOS)';
+  else if (/iPad/i.test(ua)) os = 'iPad (iPadOS)';
+  else if (/Android/i.test(ua)) os = 'Android';
+  else if (/Windows NT/i.test(ua)) os = 'Windows';
+  else if (/Macintosh|Mac OS X/i.test(ua)) os = 'macOS';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  return os ? `${browser} en ${os}` : browser;
 }
 
 const revokedTokenIds = new Map<string, number>();
@@ -116,14 +171,19 @@ export function timingSafeStringMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function signSessionToken(userId: string, role: string, tokenVersion = 1): string {
-  // Tighter 4-hour lifetime for exclusive OWNER role; 24-hour for standard users
-  const ttlMs = role === 'OWNER' ? 1000 * 60 * 60 * 4 : 1000 * 60 * 60 * 24;
+export function signSessionToken(
+  userId: string,
+  role: string,
+  tokenVersion = 1,
+  sessionId?: string
+): string {
+  const ttlMs = getSessionTtlMs(role);
   const payload: TokenPayload = {
     userId,
     role,
     jti: crypto.randomBytes(12).toString('hex'),
     tv: tokenVersion,
+    ...(sessionId ? { sid: sessionId } : {}),
     exp: Date.now() + ttlMs,
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -511,11 +571,11 @@ export function sanitizeImageInput(input: string | undefined): string | null {
   if (trimmed.startsWith('/src/assets/images/')) {
     return trimmed;
   }
+  if (/^\/api\/feed\/media\/slb_(cover|image)_[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp)$/i.test(trimmed)) {
+    return trimmed;
+  }
   if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
-    if (trimmed.length <= 4 * 1024 * 1024) {
-      return trimmed;
-    }
-    return null;
+    return trimmed;
   }
   return null;
 }
@@ -523,12 +583,20 @@ export function sanitizeImageInput(input: string | undefined): string | null {
 export function sanitizeAudioDataUrl(input: string | undefined): string | null {
   if (!input) return null;
   const trimmed = input.trim();
+  if (!trimmed) return null;
   if (
-    /^data:audio\/(mpeg|mp3|wav|x-wav|ogg|mp4|webm|aac);base64,[A-Za-z0-9+/=]+$/i.test(
+    /^\/api\/feed\/media\/slb_audio_[a-zA-Z0-9._-]+\.(mp3|wav|ogg|m4a|aac|webm)$/i.test(
       trimmed
     )
   ) {
-    if (trimmed.length <= 12 * 1024 * 1024) {
+    return trimmed;
+  }
+  if (
+    /^data:audio\/(mpeg|mp3|wav|x-wav|ogg|mp4|x-m4a|m4a|webm|aac|flac);base64,[A-Za-z0-9+/=]+$/i.test(
+      trimmed
+    )
+  ) {
+    if (trimmed.length <= 16 * 1024 * 1024) {
       return trimmed;
     }
   }

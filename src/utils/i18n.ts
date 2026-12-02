@@ -387,7 +387,7 @@ const DICTIONARIES: Record<LanguageCode, Translations> = {
       publish: 'Publicar ahora',
       publishing: 'Subiendo y publicando...',
       limitsNote:
-        'Gratis para todas las cuentas: Video (MP4, WebM, MOV) máx. 60 MB / 5 min · Audio (MP3, WAV, OGG, M4A, AAC) máx. 25 MB / 10 min.',
+        'Gratis para todas las cuentas: Video / Reel (MP4, WebM, MOV) hasta 5 minutos con conversión automática a MP4 (H.264 + AAC) de alta calidad · Fotografías (JPG, PNG, WebP) conservando nitidez original · Audio (MP3, WAV, OGG, M4A, AAC).',
       savedTitle: 'Publicaciones guardadas',
       savedSubtitle:
         'Colección privada visible únicamente en tu cuenta para escuchar y revisar cuando quieras.',
@@ -596,7 +596,7 @@ const DICTIONARIES: Record<LanguageCode, Translations> = {
       publish: 'Publish now',
       publishing: 'Uploading & publishing...',
       limitsNote:
-        'Free for every account: Video (MP4, WebM, MOV) max 60 MB / 5 min · Audio (MP3, WAV, OGG, M4A, AAC) max 25 MB / 10 min.',
+        'Free for every account: Video / Reel (MP4, WebM, MOV) up to 5 minutes with automatic high-quality MP4 (H.264 + AAC) optimization · Sharp Photos (JPG, PNG, WebP) · Audio (MP3, WAV, OGG, M4A, AAC).',
       savedTitle: 'Saved posts',
       savedSubtitle: 'Private collection visible only to your account.',
       savedEmptyTitle: 'No saved posts yet',
@@ -803,7 +803,7 @@ const DICTIONARIES: Record<LanguageCode, Translations> = {
       publish: 'Publicar agora',
       publishing: 'Enviando e publicando...',
       limitsNote:
-        'Gratuito para todas as contas: Vídeo (MP4, WebM, MOV) máx. 60 MB / 5 min · Áudio (MP3, WAV, OGG, M4A, AAC) máx. 25 MB / 10 min.',
+        'Gratuito para todas as contas: Vídeo / Reel (MP4, WebM, MOV) até 5 minutos com conversão automática para MP4 (H.264 + AAC) em alta qualidade · Fotos nítidas (JPG, PNG, WebP) · Áudio (MP3, WAV, OGG, M4A, AAC).',
       savedTitle: 'Publicações salvas',
       savedSubtitle: 'Coleção privada visível apenas na sua conta.',
       savedEmptyTitle: 'Nenhuma publicação salva',

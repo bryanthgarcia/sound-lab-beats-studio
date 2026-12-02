@@ -33,7 +33,12 @@ import type {
   VendorApplication,
   VendorProfile,
 } from '../types';
-import { apiFetch, downloadProtectedFile } from '../utils/api';
+import {
+  apiFetch,
+  downloadProtectedFile,
+  uploadImageFile,
+  validateImageUploadFile,
+} from '../utils/api';
 import { formatCurrencyTotalsList, formatMoney } from '../utils/formatters';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { ArtistBadge } from './ArtistBadge';
@@ -65,15 +70,6 @@ interface AccountViewProps {
   }) => void;
 }
 
-function readImageAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('No se pudo leer la imagen.'));
-    reader.readAsDataURL(file);
-  });
-}
-
 export const AccountView: React.FC<AccountViewProps> = ({
   currentUser,
   vendorProfile,
@@ -95,12 +91,17 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
   const [name, setName] = useState('');
   const [artistAlias, setArtistAlias] = useState('');
+  const [accountProfileType, setAccountProfileType] = useState<'comprador' | 'artista'>('comprador');
+  const [bio, setBio] = useState('');
   const [country, setCountry] = useState('Colombia');
   const [city, setCity] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string | undefined>(undefined);
+  const [coverUrl, setCoverUrl] = useState<string | undefined>(undefined);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState<'avatar' | 'cover' | null>(null);
   const [shareCopied, setShareCopied] = useState<string | null>(null);
   const [accountTab, setAccountTab] = useState<'general' | 'seguridad'>('general');
 
@@ -126,10 +127,13 @@ export const AccountView: React.FC<AccountViewProps> = ({
     if (currentUser) {
       setName(currentUser.name);
       setArtistAlias(currentUser.artistAlias);
+      setAccountProfileType(currentUser.accountProfileType || 'comprador');
+      setBio(currentUser.bio || '');
       setCountry(currentUser.country);
       setCity(currentUser.city);
       setContactPhone(currentUser.contactPhone || '');
       setAvatarUrl(currentUser.avatarUrl || vendorProfile?.avatarUrl);
+      setCoverUrl(currentUser.coverUrl || vendorProfile?.coverUrl);
       if (currentUser.emailPreferences) {
         setEmailPrefs(currentUser.emailPreferences);
       }
@@ -194,21 +198,29 @@ export const AccountView: React.FC<AccountViewProps> = ({
     e.preventDefault();
     setSavingProfile(true);
     setProfileSaved(false);
+    setProfileError(null);
     try {
       const res = await apiFetch<{ user: UserAccount }>('/api/account/profile', {
         method: 'PUT',
         body: JSON.stringify({
           name,
           artistAlias,
+          accountProfileType,
+          bio,
           country,
           city,
           contactPhone,
           avatarUrl,
+          coverUrl,
         }),
       });
       onUserUpdated(res.user);
       setProfileSaved(true);
       setTimeout(() => setProfileSaved(false), 3000);
+    } catch (err) {
+      setProfileError(
+        err instanceof Error ? err.message : 'No fue posible guardar los cambios del perfil.'
+      );
     } finally {
       setSavingProfile(false);
     }
@@ -306,12 +318,14 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
   const roleLabel =
     currentUser.role === 'OWNER'
-      ? 'Propietario · Sound Lab Beats'
+      ? 'Cuenta de propietario · Sound Lab Beats'
       : currentUser.role === 'admin'
-      ? 'Administrador Autorizado'
+      ? 'Cuenta de administrador autorizado'
       : isApprovedVendor
-      ? 'Productor / Vendedor Aprobado'
-      : 'Cliente / Artista Comprador';
+      ? 'Cuenta de vendedor / productor aprobado'
+      : currentUser.accountProfileType === 'artista'
+      ? 'Cuenta de artista'
+      : 'Cuenta de comprador';
 
   const displayAvatar = avatarUrl || currentUser.avatarUrl || vendorProfile?.avatarUrl;
 
@@ -586,6 +600,25 @@ export const AccountView: React.FC<AccountViewProps> = ({
         </div>
       )}
 
+      {((currentUser.warningsCount || 0) > 0 ||
+        (currentUser.restrictedFeatures && currentUser.restrictedFeatures.length > 0)) && (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-100 space-y-1">
+          <p className="font-semibold text-white">Avisos de moderación en tu cuenta</p>
+          {(currentUser.warningsCount || 0) > 0 && (
+            <p>
+              Advertencias registradas: <span className="font-mono">{currentUser.warningsCount}</span>
+              {currentUser.lastWarningMessage ? ` · Última: ${currentUser.lastWarningMessage}` : ''}
+            </p>
+          )}
+          {currentUser.restrictedFeatures && currentUser.restrictedFeatures.length > 0 && (
+            <p>
+              Funciones temporalmente restringidas:{' '}
+              <span className="font-mono">{currentUser.restrictedFeatures.join(', ')}</span>
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Account Sub-navigation */}
       <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#111118] p-1 w-fit">
         <button
@@ -638,6 +671,13 @@ export const AccountView: React.FC<AccountViewProps> = ({
               )}
             </div>
 
+            {profileError && (
+              <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{profileError}</span>
+              </div>
+            )}
+
             <div className="flex items-center gap-4 pb-2 border-b border-white/[0.06]">
               {displayAvatar ? (
                 <img
@@ -650,22 +690,45 @@ export const AccountView: React.FC<AccountViewProps> = ({
                   {currentUser.artistAlias.slice(0, 2).toUpperCase()}
                 </div>
               )}
-              <label className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/15 bg-[#171723] px-3.5 text-xs font-medium text-white hover:border-[#7C3AED] cursor-pointer">
-                <Camera className="h-3.5 w-3.5 text-[#A78BFA]" aria-hidden="true" />
-                <span>Cambiar foto de perfil</span>
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      const dataUrl = await readImageAsDataUrl(file);
-                      setAvatarUrl(dataUrl);
-                    }
-                  }}
-                />
-              </label>
+              <div className="space-y-1">
+                <label className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/15 bg-[#171723] px-3.5 text-xs font-medium text-white hover:border-[#7C3AED] cursor-pointer">
+                  <Camera className="h-3.5 w-3.5 text-[#A78BFA]" aria-hidden="true" />
+                  <span>
+                    {uploadingPhoto === 'avatar' ? 'Subiendo foto...' : 'Cambiar foto de perfil'}
+                  </span>
+                  <input
+                    type="file"
+                    disabled={uploadingPhoto !== null}
+                    accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setProfileError(null);
+                      const validationError = validateImageUploadFile(file);
+                      if (validationError) {
+                        setProfileError(validationError);
+                        return;
+                      }
+                      setUploadingPhoto('avatar');
+                      try {
+                        const uploaded = await uploadImageFile(file);
+                        setAvatarUrl(uploaded.url);
+                      } catch (err) {
+                        setProfileError(
+                          err instanceof Error
+                            ? err.message
+                            : 'No fue posible subir la foto de perfil.'
+                        );
+                      } finally {
+                        setUploadingPhoto(null);
+                      }
+                    }}
+                  />
+                </label>
+                <p className="text-[11px] text-[#94A3B8]">PNG, JPG o WebP · Alta resolución</p>
+              </div>
             </div>
 
             <div>
@@ -692,6 +755,26 @@ export const AccountView: React.FC<AccountViewProps> = ({
                 className="h-10 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-sm text-white focus:border-[#7C3AED] focus:outline-none"
               />
             </div>
+
+            {currentUser.role !== 'OWNER' && currentUser.role !== 'admin' && !isApprovedVendor && (
+              <div>
+                <label className="block text-xs font-medium text-[#CBD5E1] mb-1">
+                  Tipo de perfil público
+                </label>
+                <select
+                  value={accountProfileType}
+                  onChange={(e) =>
+                    setAccountProfileType(
+                      e.target.value === 'artista' ? 'artista' : 'comprador'
+                    )
+                  }
+                  className="h-10 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-sm text-white focus:border-[#7C3AED] focus:outline-none"
+                >
+                  <option value="comprador">Cuenta de comprador</option>
+                  <option value="artista">Cuenta de artista</option>
+                </select>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -733,9 +816,67 @@ export const AccountView: React.FC<AccountViewProps> = ({
               />
             </div>
 
+            <div>
+              <label className="block text-xs font-medium text-[#CBD5E1] mb-1">
+                Biografía o presentación pública (opcional)
+              </label>
+              <textarea
+                rows={3}
+                maxLength={600}
+                value={bio}
+                onChange={(e) => setBio(e.target.value)}
+                placeholder="Cuenta brevemente sobre ti, tus proyectos o estilo musical..."
+                className="w-full rounded-lg border border-white/10 bg-[#09090D] p-3 text-xs text-white placeholder-[#64748B] focus:border-[#7C3AED] focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/15 bg-[#171723] px-3.5 text-xs font-medium text-white hover:border-[#7C3AED] cursor-pointer">
+                <Camera className="h-3.5 w-3.5 text-[#60A5FA]" aria-hidden="true" />
+                <span>
+                  {uploadingPhoto === 'cover'
+                    ? 'Subiendo portada...'
+                    : coverUrl
+                    ? 'Cambiar foto de portada'
+                    : 'Subir foto de portada (opcional)'}
+                </span>
+                <input
+                  type="file"
+                  disabled={uploadingPhoto !== null}
+                  accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setProfileError(null);
+                    const validationError = validateImageUploadFile(file);
+                    if (validationError) {
+                      setProfileError(validationError);
+                      return;
+                    }
+                    setUploadingPhoto('cover');
+                    try {
+                      const uploaded = await uploadImageFile(file);
+                      setCoverUrl(uploaded.url);
+                    } catch (err) {
+                      setProfileError(
+                        err instanceof Error
+                          ? err.message
+                          : 'No fue posible subir la foto de portada.'
+                      );
+                    } finally {
+                      setUploadingPhoto(null);
+                    }
+                  }}
+                />
+              </label>
+              <p className="text-[11px] text-[#94A3B8]">PNG, JPG o WebP · Alta resolución</p>
+            </div>
+
             <button
               type="submit"
-              disabled={savingProfile}
+              disabled={savingProfile || uploadingPhoto !== null}
               className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#7C3AED] px-5 text-sm font-medium text-white hover:bg-[#6D28D9] disabled:opacity-60 transition-colors cursor-pointer"
             >
               <Save className="h-4 w-4" aria-hidden="true" />

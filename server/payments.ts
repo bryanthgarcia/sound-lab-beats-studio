@@ -16,9 +16,25 @@ import { resolveCommercialPrivileges } from './privileges.ts';
 import { timingSafeStringMatch } from './security.ts';
 import { getDb, saveDb } from './store.ts';
 import type { ServerDatabase, StoredUser } from './store.ts';
+import {
+  getEffectiveWompiConfig,
+  getEffectiveStripeConfig,
+  getEffectivePayPalConfig,
+} from './integrations.ts';
 
-export function getPaymentMode(): 'test' | 'live' {
-  return process.env.PAYMENT_MODE === 'live' ? 'live' : 'test';
+export function getPaymentMode(db = getDb()): 'test' | 'live' {
+  const wompi = getEffectiveWompiConfig(db);
+  const stripe = getEffectiveStripeConfig(db);
+  const paypal = getEffectivePayPalConfig(db);
+  if (
+    (wompi.active && wompi.mode === 'live') ||
+    (stripe.active && stripe.mode === 'live') ||
+    (paypal.active && paypal.mode === 'live') ||
+    process.env.PAYMENT_MODE === 'live'
+  ) {
+    return 'live';
+  }
+  return 'test';
 }
 
 export const PROVIDER_CURRENCIES: Record<
@@ -74,27 +90,19 @@ export function appendAuditLog(
   }
 }
 
-export function getPaymentProvidersStatus(): PaymentProviderInfo[] {
-  const mode = getPaymentMode();
-  const wompiPub = (process.env.WOMPI_PUBLIC_KEY || '').trim();
-  const wompiPriv = (process.env.WOMPI_PRIVATE_KEY || '').trim();
-  const wompiIntegrity = (process.env.WOMPI_INTEGRITY_SECRET || '').trim();
-  const wompiEvents = (process.env.WOMPI_EVENTS_SECRET || '').trim();
-
-  const stripeSecret = (process.env.STRIPE_SECRET_KEY || '').trim();
-  const stripeWebhook = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-
-  const paypalId = (process.env.PAYPAL_CLIENT_ID || '').trim();
-  const paypalSecret = (process.env.PAYPAL_CLIENT_SECRET || '').trim();
-  const paypalWebhook = (process.env.PAYPAL_WEBHOOK_ID || '').trim();
+export function getPaymentProvidersStatus(db = getDb()): PaymentProviderInfo[] {
+  const wompiEff = getEffectiveWompiConfig(db);
+  const stripeEff = getEffectiveStripeConfig(db);
+  const paypalEff = getEffectivePayPalConfig(db);
 
   return [
     {
       provider: 'wompi',
       name: 'Wompi Colombia',
-      configured: Boolean(wompiPub && wompiIntegrity),
-      webhookConfigured: Boolean(wompiEvents && wompiPriv),
-      mode,
+      configured: wompiEff.isConfigured,
+      active: wompiEff.active,
+      webhookConfigured: Boolean(wompiEff.eventsSecret && wompiEff.privateKey),
+      mode: wompiEff.mode,
       supportedCurrencies: PROVIDER_CURRENCIES.wompi,
       payoutApiReady: false,
       colombiaNotes:
@@ -103,9 +111,10 @@ export function getPaymentProvidersStatus(): PaymentProviderInfo[] {
     {
       provider: 'stripe',
       name: 'Stripe',
-      configured: Boolean(stripeSecret),
-      webhookConfigured: Boolean(stripeWebhook),
-      mode,
+      configured: stripeEff.isConfigured,
+      active: stripeEff.active,
+      webhookConfigured: Boolean(stripeEff.webhookSecret),
+      mode: stripeEff.mode,
       supportedCurrencies: PROVIDER_CURRENCIES.stripe,
       payoutApiReady: false,
       colombiaNotes:
@@ -114,11 +123,12 @@ export function getPaymentProvidersStatus(): PaymentProviderInfo[] {
     {
       provider: 'paypal',
       name: 'PayPal',
-      configured: Boolean(paypalId && paypalSecret),
-      webhookConfigured: Boolean(paypalWebhook),
-      mode,
+      configured: paypalEff.isConfigured,
+      active: paypalEff.active,
+      webhookConfigured: Boolean(paypalEff.webhookId),
+      mode: paypalEff.mode === 'live' ? 'live' : 'test',
       supportedCurrencies: PROVIDER_CURRENCIES.paypal,
-      payoutApiReady: Boolean(paypalId && paypalSecret),
+      payoutApiReady: Boolean(paypalEff.isConfigured),
       colombiaNotes:
         'PayPal Checkout v2 soporta USD, EUR y MXN (PayPal no admite COP). Los retiros por PayPal Payouts requieren aprobación de Payouts en tu cuenta PayPal Business.',
     },
@@ -127,32 +137,38 @@ export function getPaymentProvidersStatus(): PaymentProviderInfo[] {
 
 // ---------- WOMPI HELPERS ----------
 
-function getWompiApiBase(): string {
-  return getPaymentMode() === 'live'
+function getWompiApiBase(db = getDb()): string {
+  const wompi = getEffectiveWompiConfig(db);
+  return wompi.mode === 'live'
     ? 'https://production.wompi.co/v1'
     : 'https://sandbox.wompi.co/v1';
 }
 
-export function createWompiCheckoutUrl(params: {
-  reference: string;
-  amount: number;
-  currency: CurrencyCode;
-  redirectUrl: string;
-  buyerEmail: string;
-}): string {
-  const publicKey = (process.env.WOMPI_PUBLIC_KEY || '').trim();
-  const integritySecret = (process.env.WOMPI_INTEGRITY_SECRET || '').trim();
-  if (!publicKey || !integritySecret) {
+export function createWompiCheckoutUrl(
+  params: {
+    reference: string;
+    amount: number;
+    currency: CurrencyCode;
+    redirectUrl: string;
+    buyerEmail: string;
+  },
+  db = getDb()
+): string {
+  const wompi = getEffectiveWompiConfig(db);
+  if (!wompi.isConfigured) {
     throw new Error(
-      'Wompi no está configurado (faltan WOMPI_PUBLIC_KEY o WOMPI_INTEGRITY_SECRET).'
+      'Wompi no está configurado (faltan Llave Pública o Secreto de Integridad).'
     );
   }
+  if (!wompi.active) {
+    throw new Error('El método de pago Wompi Colombia está desactivado temporalmente.');
+  }
   const amountInCents = Math.round(params.amount * 100);
-  const signaturePayload = `${params.reference}${amountInCents}${params.currency}${integritySecret}`;
+  const signaturePayload = `${params.reference}${amountInCents}${params.currency}${wompi.integritySecret}`;
   const signature = crypto.createHash('sha256').update(signaturePayload).digest('hex');
 
   const url = new URL('https://checkout.wompi.co/p/');
-  url.searchParams.set('public-key', publicKey);
+  url.searchParams.set('public-key', wompi.publicKey);
   url.searchParams.set('currency', params.currency);
   url.searchParams.set('amount-in-cents', String(amountInCents));
   url.searchParams.set('reference', params.reference);
@@ -164,19 +180,21 @@ export function createWompiCheckoutUrl(params: {
   return url.toString();
 }
 
-export async function fetchWompiTransaction(wompiTxId: string): Promise<{
+export async function fetchWompiTransaction(
+  wompiTxId: string,
+  db = getDb()
+): Promise<{
   id: string;
   reference: string;
   status: string;
   amount_in_cents: number;
   currency: string;
 } | null> {
-  const privKey = (process.env.WOMPI_PRIVATE_KEY || '').trim();
-  const pubKey = (process.env.WOMPI_PUBLIC_KEY || '').trim();
-  const key = privKey || pubKey;
+  const wompi = getEffectiveWompiConfig(db);
+  const key = wompi.privateKey || wompi.publicKey;
   if (!key) return null;
 
-  const res = await fetch(`${getWompiApiBase()}/transactions/${encodeURIComponent(wompiTxId)}`, {
+  const res = await fetch(`${getWompiApiBase(db)}/transactions/${encodeURIComponent(wompiTxId)}`, {
     headers: { Authorization: `Bearer ${key}` },
   });
   if (!res.ok) return null;
@@ -203,9 +221,11 @@ function getNestedValue(obj: Record<string, unknown>, dotPath: string): unknown 
 
 export function verifyWompiWebhookSignature(
   body: Record<string, unknown>,
-  headerChecksum?: string
+  headerChecksum?: string,
+  db = getDb()
 ): boolean {
-  const eventsSecret = (process.env.WOMPI_EVENTS_SECRET || '').trim();
+  const wompi = getEffectiveWompiConfig(db);
+  const eventsSecret = wompi.eventsSecret;
   if (!eventsSecret) return false;
 
   const signatureObj = body.signature as
@@ -250,12 +270,15 @@ export function verifyWompiWebhookSignature(
 
 // ---------- STRIPE HELPERS ----------
 
-function getStripeClient(): Stripe {
-  const secretKey = (process.env.STRIPE_SECRET_KEY || '').trim();
-  if (!secretKey) {
-    throw new Error('Stripe no está configurado (falta STRIPE_SECRET_KEY).');
+function getStripeClient(db = getDb()): Stripe {
+  const stripe = getEffectiveStripeConfig(db);
+  if (!stripe.isConfigured) {
+    throw new Error('Stripe no está configurado (falta clave secreta).');
   }
-  return new Stripe(secretKey);
+  if (!stripe.active) {
+    throw new Error('El método de pago Stripe está desactivado temporalmente.');
+  }
+  return new Stripe(stripe.secretKey);
 }
 
 export async function createStripeCheckoutSession(params: {
@@ -311,14 +334,15 @@ export async function retrieveStripeSession(sessionId: string) {
 
 export function verifyStripeWebhookEvent(
   rawBody: Buffer,
-  signatureHeader: string
+  signatureHeader: string,
+  db = getDb()
 ): Stripe.Event {
-  const stripe = getStripeClient();
-  const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-  if (!webhookSecret) {
+  const stripe = getStripeClient(db);
+  const stripeConfig = getEffectiveStripeConfig(db);
+  if (!stripeConfig.webhookSecret) {
     throw new Error('STRIPE_WEBHOOK_SECRET no está configurado.');
   }
-  return stripe.webhooks.constructEvent(rawBody, signatureHeader, webhookSecret);
+  return stripe.webhooks.constructEvent(rawBody, signatureHeader, stripeConfig.webhookSecret);
 }
 
 export async function executeStripeRefund(paymentIntentId: string, amount?: number) {
@@ -331,22 +355,25 @@ export async function executeStripeRefund(paymentIntentId: string, amount?: numb
 
 // ---------- PAYPAL HELPERS ----------
 
-function getPayPalApiBase(): string {
-  return getPaymentMode() === 'live'
+function getPayPalApiBase(db = getDb()): string {
+  const paypal = getEffectivePayPalConfig(db);
+  return paypal.mode === 'live'
     ? 'https://api-m.paypal.com'
     : 'https://api-m.sandbox.paypal.com';
 }
 
-async function getPayPalAccessToken(): Promise<string> {
-  const clientId = (process.env.PAYPAL_CLIENT_ID || '').trim();
-  const clientSecret = (process.env.PAYPAL_CLIENT_SECRET || '').trim();
-  if (!clientId || !clientSecret) {
+async function getPayPalAccessToken(db = getDb()): Promise<string> {
+  const paypal = getEffectivePayPalConfig(db);
+  if (!paypal.isConfigured) {
     throw new Error(
       'PayPal no está configurado (faltan PAYPAL_CLIENT_ID o PAYPAL_CLIENT_SECRET).'
     );
   }
-  const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-  const res = await fetch(`${getPayPalApiBase()}/v1/oauth2/token`, {
+  if (!paypal.active) {
+    throw new Error('El método de pago PayPal está desactivado temporalmente.');
+  }
+  const auth = Buffer.from(`${paypal.clientId}:${paypal.clientSecret}`).toString('base64');
+  const res = await fetch(`${getPayPalApiBase(db)}/v1/oauth2/token`, {
     method: 'POST',
     headers: {
       Authorization: `Basic ${auth}`,
@@ -475,14 +502,16 @@ export async function capturePayPalOrder(paypalOrderId: string): Promise<{
 
 export async function verifyPayPalWebhookSignature(
   headers: Record<string, string | string[] | undefined>,
-  webhookEvent: unknown
+  webhookEvent: unknown,
+  db = getDb()
 ): Promise<boolean> {
-  const webhookId = (process.env.PAYPAL_WEBHOOK_ID || '').trim();
+  const paypal = getEffectivePayPalConfig(db);
+  const webhookId = paypal.webhookId;
   if (!webhookId) return false;
   try {
-    const token = await getPayPalAccessToken();
+    const token = await getPayPalAccessToken(db);
     const res = await fetch(
-      `${getPayPalApiBase()}/v1/notifications/verify-webhook-signature`,
+      `${getPayPalApiBase(db)}/v1/notifications/verify-webhook-signature`,
       {
         method: 'POST',
         headers: {

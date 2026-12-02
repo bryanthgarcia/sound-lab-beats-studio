@@ -63,6 +63,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [specialty, setSpecialty] = useState('');
   const [selectedGenres, setSelectedGenres] = useState<string[]>(['Reggaetón']);
   const [bio, setBio] = useState('');
+  const [accountProfileType, setAccountProfileType] = useState<'comprador' | 'artista'>('comprador');
 
   // Recovery capabilities & state
   const [capabilities, setCapabilities] = useState<{
@@ -322,6 +323,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           specialty,
           genres: selectedGenres,
           bio,
+          accountProfileType,
         }),
       });
       setAuthToken(data.token);
@@ -676,6 +678,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </label>
               <input
                 type="password"
+                autoComplete="new-password"
                 required
                 minLength={10}
                 value={ownerSetupPassword}
@@ -690,6 +693,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </label>
               <input
                 type="password"
+                autoComplete="new-password"
                 required
                 minLength={10}
                 value={ownerSetupConfirm}
@@ -725,6 +729,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </label>
               <input
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -754,6 +759,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
               <input
                 type="password"
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -781,6 +787,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </label>
                 <input
                   type="text"
+                  autoComplete="name"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -794,6 +801,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </label>
                 <input
                   type="text"
+                  autoComplete="nickname"
                   value={artistAlias}
                   onChange={(e) => setArtistAlias(e.target.value)}
                   placeholder="Ospina Sound"
@@ -809,6 +817,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </label>
                 <input
                   type="email"
+                  autoComplete="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -822,6 +831,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   minLength={8}
                   required
                   value={password}
@@ -884,6 +894,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   className="h-10 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-sm text-white placeholder-[#64748B] focus:border-[#7C3AED] focus:outline-none"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#CBD5E1] mb-1.5">
+                Tipo de perfil público inicial
+              </label>
+              <select
+                value={accountProfileType}
+                onChange={(e) =>
+                  setAccountProfileType(e.target.value as 'comprador' | 'artista')
+                }
+                className="h-10 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-xs text-white focus:border-[#7C3AED] focus:outline-none"
+              >
+                <option value="comprador">Cuenta de comprador / oyente</option>
+                <option value="artista">Cuenta de artista / creador musical</option>
+              </select>
             </div>
 
             <label className="flex items-start gap-2.5 rounded-lg border border-white/[0.08] bg-[#151520] p-3 cursor-pointer">
@@ -1159,6 +1185,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       </label>
                       <input
                         type="password"
+                        autoComplete="new-password"
                         required
                         minLength={8}
                         value={newPassword}
@@ -1173,6 +1200,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       </label>
                       <input
                         type="password"
+                        autoComplete="new-password"
                         required
                         minLength={8}
                         value={confirmNewPassword}
@@ -1236,6 +1264,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     />
                     <input
                       type="password"
+                      autoComplete="new-password"
                       required
                       minLength={8}
                       value={newPassword}
@@ -1245,6 +1274,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     />
                     <input
                       type="password"
+                      autoComplete="new-password"
                       required
                       minLength={8}
                       value={confirmNewPassword}

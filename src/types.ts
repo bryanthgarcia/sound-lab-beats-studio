@@ -98,6 +98,7 @@ export interface PaymentProviderInfo {
   provider: PaymentProvider;
   name: string;
   configured: boolean;
+  active?: boolean;
   webhookConfigured: boolean;
   mode: 'test' | 'live';
   supportedCurrencies: CurrencyCode[];
@@ -270,6 +271,7 @@ export interface GenreItem {
 
 export type ManualBadgeTier =
   | 'owner'
+  | 'ruby'
   | 'collaborator'
   | 'enterprise'
   | 'pro'
@@ -279,12 +281,24 @@ export type ManualBadgeTier =
 
 export type TwoFactorMethod = 'totp' | 'email' | 'sms';
 
+export interface AuthorizedSession {
+  id: string;
+  deviceName: string;
+  userAgent: string;
+  ip: string;
+  trusted: boolean;
+  createdAt: string;
+  lastActiveAt: string;
+  current?: boolean;
+}
+
 export interface CommercialPrivileges {
   effectivePlanTier: SellerPlanTier;
   paidPlanTier: SellerPlanTier;
   unlockedTiers: SellerPlanTier[];
   isOfficialCollaborator: boolean;
-  privilegeSource: 'owner' | 'collaborator' | 'manual_badge' | 'paid_plan' | 'free';
+  isRubyBadge?: boolean;
+  privilegeSource: 'owner' | 'ruby' | 'collaborator' | 'manual_badge' | 'paid_plan' | 'free';
   commissionRate: number;
 }
 
@@ -333,11 +347,164 @@ export interface MusicProduct {
   featured?: boolean;
   salesCount: number;
   createdAt: string;
+  likes?: string[];
+  likesCount?: number;
+  likedByMe?: boolean;
+  savedBy?: string[];
+  savedByMe?: boolean;
+  sharesCount?: number;
+  shares?: Array<{ userId?: string; sharedAt: string; platform?: string }>;
+  viewsCount?: number;
+  playsCount?: number;
+  commentsCount?: number;
+  comments?: ProductComment[];
+}
+
+export interface ProductComment {
+  id: string;
+  productId: string;
+  authorUserId: string;
+  authorName: string;
+  authorAlias: string;
+  authorAvatar?: string;
+  authorRole: UserRole;
+  authorPlanTier?: SellerPlanTier | string;
+  authorManualBadgeTier?: ManualBadgeTier;
+  isOwnerAccount: boolean;
+  content: string;
+  createdAt: string;
+}
+
+export interface ProfileVisit {
+  id: string;
+  targetUserId: string;
+  visitorUserId: string;
+  visitorName: string;
+  visitorAlias: string;
+  visitorAvatar?: string;
+  visitorRole: UserRole;
+  visitorPlanTier?: SellerPlanTier | string;
+  visitorBadgeTier?: ManualBadgeTier;
+  isVisitorOwner?: boolean;
+  visitedAt: string;
+}
+
+export interface ContentInteractingUser {
+  userId: string;
+  name: string;
+  artistAlias: string;
+  avatarUrl?: string;
+  role: UserRole;
+  planTier?: SellerPlanTier | string;
+  manualBadgeTier?: ManualBadgeTier;
+  isOwnerAccount?: boolean;
+  interactedAt?: string;
+  type: 'like' | 'comment' | 'save' | 'share' | 'play';
+  detail?: string;
 }
 
 export interface CartItem {
   product: MusicProduct;
   quantity: number;
+}
+
+export type UserAccountStatus = 'activo' | 'suspendido' | 'bloqueado';
+
+export type UserAccountCategory =
+  | 'comprador'
+  | 'vendedor'
+  | 'artista'
+  | 'administrador'
+  | 'propietario';
+
+export type UserFeatureRestriction =
+  | 'publicar_feed'
+  | 'vender_productos'
+  | 'enviar_mensajes'
+  | 'retirar_fondos';
+
+export type UserReportReason =
+  | 'estafa_o_fraude'
+  | 'incumplimiento_servicio'
+  | 'comportamiento_abusivo'
+  | 'suplantacion_identidad'
+  | 'contenido_prohibido'
+  | 'spam_o_publicidad'
+  | 'otro';
+
+export type UserReportStatus =
+  | 'pendiente_revision'
+  | 'en_investigacion'
+  | 'resuelto'
+  | 'desestimado';
+
+export interface UserReportEvidence {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
+export interface UserReport {
+  id: string;
+  reporterUserId: string;
+  reporterName: string;
+  reporterAlias: string;
+  reporterEmail: string;
+  reportedUserId: string;
+  reportedName: string;
+  reportedAlias: string;
+  reportedEmail: string;
+  reportedRole: UserRole;
+  reason: UserReportReason;
+  description: string;
+  relatedOrderNumber?: string;
+  evidenceText?: string;
+  evidenceAttachments: UserReportEvidence[];
+  status: UserReportStatus;
+  adminNotes?: string;
+  resolutionSummary?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type UserSanctionType =
+  | 'advertencia'
+  | 'suspension_temporal'
+  | 'restringir_funciones'
+  | 'reactivar'
+  | 'bloqueo_permanente'
+  | 'eliminacion_definitiva';
+
+export interface UserSanctionAction {
+  id: string;
+  targetUserId: string;
+  targetAlias: string;
+  targetEmail: string;
+  type: UserSanctionType;
+  reason: string;
+  details?: string;
+  durationDays?: number;
+  suspendedUntil?: string | null;
+  restrictedFeatures?: UserFeatureRestriction[];
+  relatedReportId?: string;
+  actorUserId: string;
+  actorAlias: string;
+  createdAt: string;
+}
+
+export interface DeletedAccountArchiveItem {
+  id: string;
+  emailHash: string;
+  artistAlias: string;
+  role: UserRole;
+  joinedAt: string;
+  deletedAt: string;
+  reason: string;
+  deletedBy: string;
+  relatedReportsCount: number;
 }
 
 export interface UserAccount {
@@ -346,6 +513,9 @@ export interface UserAccount {
   artistAlias: string;
   email: string;
   role: UserRole;
+  accountProfileType?: 'comprador' | 'artista';
+  bio?: string;
+  coverUrl?: string;
   country: string;
   city: string;
   contactPhone?: string;
@@ -362,7 +532,18 @@ export interface UserAccount {
   twoFactorMethod?: TwoFactorMethod | null;
   hasPassword?: boolean;
   lastLoginAt?: string;
-  status: 'activo' | 'suspendido';
+  status: UserAccountStatus;
+  suspendedUntil?: string | null;
+  suspensionReason?: string | null;
+  restrictedFeatures?: UserFeatureRestriction[];
+  warningsCount?: number;
+  lastWarningMessage?: string | null;
+  identityVerificationStatus?: 'no_verificado' | 'pendiente' | 'verificado';
+  vendorId?: string;
+  feedPostsCount?: number;
+  productsCount?: number;
+  reportsReceivedCount?: number;
+  pendingReportsCount?: number;
   joinedAt: string;
   planTier?: SellerPlanTier | string;
   paidPlanTier?: SellerPlanTier | string;
@@ -376,7 +557,9 @@ export interface PublicUserProfile {
   name: string;
   artistAlias: string;
   avatarUrl?: string;
+  coverUrl?: string;
   role: UserRole;
+  accountProfileType?: 'comprador' | 'artista';
   country: string;
   city: string;
   joinedAt: string;
@@ -384,7 +567,18 @@ export interface PublicUserProfile {
   vendorId?: string;
   bio?: string;
   specialty?: string;
-  userStatus?: 'activo' | 'suspendido';
+  email?: string;
+  emailVerified?: boolean;
+  phoneVerified?: boolean;
+  identityVerificationStatus?: 'no_verificado' | 'pendiente' | 'verificado';
+  userStatus?: UserAccountStatus;
+  suspendedUntil?: string | null;
+  suspensionReason?: string | null;
+  restrictedFeatures?: UserFeatureRestriction[];
+  warningsCount?: number;
+  reportsReceivedCount?: number;
+  pendingReportsCount?: number;
+  sanctions?: UserSanctionAction[];
   planTier?: SellerPlanTier | string;
   manualBadgeTier?: ManualBadgeTier;
   commercialPrivileges?: CommercialPrivileges;
@@ -486,6 +680,9 @@ export interface OwnerCreatorProfile {
   projectLinks: ProjectLink[];
   publicContactEmail: string;
   followStats?: FollowStats;
+  profileViewsEnabled?: boolean;
+  profileViewsCount?: number;
+  totalLikesReceived?: number;
 }
 
 export interface VendorApplication {
@@ -672,12 +869,23 @@ export interface FeedPost {
   categoryTag: FeedCategoryTag | string;
   description: string;
   durationSec?: number;
+  processingStatus?: 'processing' | 'ready' | 'failed';
+  processingProgress?: number;
+  processingStage?: string;
+  videoWidth?: number;
+  videoHeight?: number;
+  originalSizeBytes?: number;
+  optimizedSizeBytes?: number;
   createdAt: string;
   updatedAt?: string;
   isHidden?: boolean;
   likes: string[];
   savedBy: string[];
   comments: FeedComment[];
+  viewsCount?: number;
+  sharesCount?: number;
+  shares?: Array<{ userId?: string; sharedAt: string; platform?: string }>;
+  viewedBy?: Array<{ userId?: string; viewedAt: string }>;
 }
 
 export interface FeedPostView {
@@ -698,6 +906,13 @@ export interface FeedPostView {
   categoryTag: FeedCategoryTag | string;
   description: string;
   durationSec?: number;
+  processingStatus?: 'processing' | 'ready' | 'failed';
+  processingProgress?: number;
+  processingStage?: string;
+  videoWidth?: number;
+  videoHeight?: number;
+  originalSizeBytes?: number;
+  optimizedSizeBytes?: number;
   createdAt: string;
   updatedAt?: string;
   isHidden?: boolean;
@@ -705,6 +920,8 @@ export interface FeedPostView {
   commentsCount: number;
   likedByMe: boolean;
   savedByMe: boolean;
+  viewsCount: number;
+  sharesCount: number;
   comments: FeedComment[];
 }
 
@@ -730,7 +947,17 @@ export interface FeedReport {
 export interface UserNotification {
   id: string;
   userId: string;
-  type: 'like' | 'comment' | 'reply' | 'follow';
+  type:
+    | 'like'
+    | 'comment'
+    | 'reply'
+    | 'follow'
+    | 'report_received'
+    | 'report_update'
+    | 'new_user_report'
+    | 'account_warning'
+    | 'account_restriction'
+    | 'account_reactivated';
   actorUserId: string;
   actorAlias: string;
   actorAvatar?: string;
@@ -741,6 +968,250 @@ export interface UserNotification {
   postId?: string;
   postTitle?: string;
   commentExcerpt?: string;
+  title?: string;
+  message?: string;
+  reportId?: string;
+  targetSection?: ActiveSection;
   read: boolean;
   createdAt: string;
 }
+
+export type IntegrationServiceId = 'email' | 'sms' | 'wompi' | 'stripe' | 'paypal';
+
+export interface SmtpIntegrationConfig {
+  active: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  passEncrypted?: string;
+  fromEmail: string;
+  fromName: string;
+  lastTestedAt?: string;
+  lastTestStatus?: 'success' | 'error' | 'pending';
+  lastTestMessage?: string;
+}
+
+export interface SmsIntegrationConfig {
+  active: boolean;
+  provider: 'twilio';
+  accountSid: string;
+  authTokenEncrypted?: string;
+  fromNumber: string;
+  lastTestedAt?: string;
+  lastTestStatus?: 'success' | 'error' | 'pending';
+  lastTestMessage?: string;
+}
+
+export interface WompiIntegrationConfig {
+  active: boolean;
+  mode: 'test' | 'live';
+  publicKey: string;
+  privateKeyEncrypted?: string;
+  integritySecretEncrypted?: string;
+  eventsSecretEncrypted?: string;
+  lastTestedAt?: string;
+  lastTestStatus?: 'success' | 'error' | 'pending';
+  lastTestMessage?: string;
+}
+
+export interface StripeIntegrationConfig {
+  active: boolean;
+  mode: 'test' | 'live';
+  publishableKey: string;
+  secretKeyEncrypted?: string;
+  webhookSecretEncrypted?: string;
+  lastTestedAt?: string;
+  lastTestStatus?: 'success' | 'error' | 'pending';
+  lastTestMessage?: string;
+}
+
+export interface PayPalIntegrationConfig {
+  active: boolean;
+  mode: 'sandbox' | 'live';
+  clientId: string;
+  clientSecretEncrypted?: string;
+  webhookId?: string;
+  lastTestedAt?: string;
+  lastTestStatus?: 'success' | 'error' | 'pending';
+  lastTestMessage?: string;
+}
+
+export interface IntegrationSettings {
+  email: SmtpIntegrationConfig;
+  sms: SmsIntegrationConfig;
+  wompi: WompiIntegrationConfig;
+  stripe: StripeIntegrationConfig;
+  paypal: PayPalIntegrationConfig;
+  updatedAt?: string;
+}
+
+export interface MaskedIntegrationSettings {
+  email: {
+    active: boolean;
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    hasPassword: boolean;
+    fromEmail: string;
+    fromName: string;
+    lastTestedAt?: string;
+    lastTestStatus?: 'success' | 'error' | 'pending';
+    lastTestMessage?: string;
+    isConfigured: boolean;
+    source: 'database' | 'environment' | 'unconfigured';
+  };
+  sms: {
+    active: boolean;
+    provider: 'twilio';
+    accountSid: string;
+    hasAuthToken: boolean;
+    fromNumber: string;
+    lastTestedAt?: string;
+    lastTestStatus?: 'success' | 'error' | 'pending';
+    lastTestMessage?: string;
+    isConfigured: boolean;
+    source: 'database' | 'environment' | 'unconfigured';
+  };
+  wompi: {
+    active: boolean;
+    mode: 'test' | 'live';
+    publicKey: string;
+    hasPrivateKey: boolean;
+    hasIntegritySecret: boolean;
+    hasEventsSecret: boolean;
+    lastTestedAt?: string;
+    lastTestStatus?: 'success' | 'error' | 'pending';
+    lastTestMessage?: string;
+    isConfigured: boolean;
+    source: 'database' | 'environment' | 'unconfigured';
+  };
+  stripe: {
+    active: boolean;
+    mode: 'test' | 'live';
+    publishableKey: string;
+    hasSecretKey: boolean;
+    hasWebhookSecret: boolean;
+    lastTestedAt?: string;
+    lastTestStatus?: 'success' | 'error' | 'pending';
+    lastTestMessage?: string;
+    isConfigured: boolean;
+    source: 'database' | 'environment' | 'unconfigured';
+  };
+  paypal: {
+    active: boolean;
+    mode: 'sandbox' | 'live';
+    clientId: string;
+    hasClientSecret: boolean;
+    webhookId?: string;
+    lastTestedAt?: string;
+    lastTestStatus?: 'success' | 'error' | 'pending';
+    lastTestMessage?: string;
+    isConfigured: boolean;
+    source: 'database' | 'environment' | 'unconfigured';
+  };
+  updatedAt?: string;
+}
+
+export interface IntegrationLogEntry {
+  id: string;
+  service: IntegrationServiceId | 'database' | 'system';
+  action:
+    | 'test_connection'
+    | 'config_update'
+    | 'toggle_status'
+    | 'webhook_received'
+    | 'backup_created'
+    | 'backup_verified'
+    | 'backup_restored'
+    | 'dispatch_email'
+    | 'dispatch_sms';
+  status: 'success' | 'error' | 'info';
+  message: string;
+  details?: Record<string, unknown>;
+  createdAt: string;
+  actorUserId?: string;
+  actorIp?: string;
+}
+
+export interface DatabaseBackupInfo {
+  fileName: string;
+  sizeBytes: number;
+  createdAt: string;
+  userCount: number;
+  vendorCount: number;
+  productCount: number;
+  orderCount: number;
+  feedPostCount?: number;
+  isAutomatic: boolean;
+  sha256?: string;
+  verified?: boolean;
+}
+
+export interface BackupVerificationResult {
+  ok: boolean;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: string;
+  ownerIntact: boolean;
+  userCount: number;
+  vendorCount: number;
+  productCount: number;
+  orderCount: number;
+  feedPostCount: number;
+  missingMediaCount: number;
+  errors: string[];
+}
+
+export interface DataProtectionCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DataProtectionAuditReport {
+  ok: boolean;
+  checkedAt: string;
+  databasePath: string;
+  summary: string;
+  checks: DataProtectionCheckItem[];
+  stats: {
+    totalUsers: number;
+    ownerCount: number;
+    adminCount: number;
+    vendorCount: number;
+    buyerCount: number;
+    artistCount: number;
+    productsCount: number;
+    feedPostsCount: number;
+    ordersCount: number;
+    mediaFilesCount: number;
+    deliverableFilesCount: number;
+    missingMediaReferences: number;
+    syntheticAccountsDetected: number;
+    backupsCount: number;
+    latestVerifiedBackup?: string | null;
+  };
+}
+
+export interface OwnerIntegrationsPayload {
+  integrations: MaskedIntegrationSettings;
+  webhooks: {
+    wompi: string;
+    stripe: string;
+    paypal: string;
+  };
+  logs: IntegrationLogEntry[];
+  backups: DatabaseBackupInfo[];
+  protectionStatus: {
+    databasePath: string;
+    backupsCount: number;
+    permanentProtectionActive: boolean;
+    lastAutoBackupAt?: string;
+    lastVerifiedAudit?: DataProtectionAuditReport;
+  };
+}
+

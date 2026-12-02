@@ -3,8 +3,10 @@ import {
   ArrowLeft,
   Award,
   Calendar,
+  Flag,
   MapPin,
   MessageSquare,
+  ShieldAlert,
   ShieldCheck,
   UserCheck,
   UserPlus,
@@ -15,6 +17,7 @@ import { ArtistBadge } from './ArtistBadge';
 import { AuthorFeedList } from './AuthorFeedList';
 import { BadgeManagerModal } from './BadgeManagerModal';
 import { FollowListModal } from './FollowListModal';
+import { ReportUserModal } from './ReportUserModal';
 
 interface UserPublicProfileProps {
   userId: string;
@@ -64,6 +67,7 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
   const [followLoading, setFollowLoading] = useState(false);
   const [modalTab, setModalTab] = useState<'followers' | 'following' | null>(null);
   const [badgeModalOpen, setBadgeModalOpen] = useState(false);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
   const [badgeNotice, setBadgeNotice] = useState<string | null>(null);
 
   const loadProfile = async () => {
@@ -163,12 +167,14 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
 
   const accountRoleLabel =
     profile.role === 'OWNER'
-      ? 'Propietario Oficial · Sound Lab Beats'
+      ? 'Cuenta de propietario · Sound Lab Beats'
       : profile.role === 'admin'
-      ? 'Administrador · Sound Lab Beats'
-      : profile.vendorId
-      ? 'Productor / Vendedor'
-      : 'Artista / Comprador';
+      ? 'Cuenta de administrador · Sound Lab Beats'
+      : profile.vendorId || profile.role === 'vendedor'
+      ? 'Cuenta de vendedor / productor'
+      : profile.accountProfileType === 'artista'
+      ? 'Cuenta de artista'
+      : 'Cuenta de comprador';
 
   return (
     <section className="mx-auto max-w-5xl px-4 sm:px-6 py-8 sm:py-12 space-y-8">
@@ -181,7 +187,7 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           <span>
             {backButtonLabel ||
-              (onBackToAdmin ? 'Volver al Panel del Propietario' : 'Volver')}
+              (onBackToAdmin ? 'Volver a Todos los usuarios' : 'Volver')}
           </span>
         </button>
 
@@ -204,9 +210,22 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
       )}
 
       <div className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111118]">
-        {/* Decorative studio gradient banner */}
-        <div className="relative h-32 sm:h-40 w-full bg-gradient-to-r from-[#1A1230] via-[#13192D] to-[#111118]">
-          <div className="absolute inset-0 bg-[radial-gradient(circle_at_25%_35%,rgba(124,58,237,0.28),transparent_60%)]" />
+        {/* Studio cover or gradient banner */}
+        <div className="relative h-36 sm:h-48 w-full bg-gradient-to-r from-[#1A1230] via-[#13192D] to-[#111118]">
+          {profile.coverUrl ? (
+            <img
+              src={profile.coverUrl}
+              alt={`Portada de ${profile.artistAlias || profile.name}`}
+              referrerPolicy="no-referrer"
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="absolute inset-0 bg-[radial-gradient(circle_at_25%_35%,rgba(124,58,237,0.28),transparent_60%)]" />
+          )}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 bg-gradient-to-t from-[#111118] via-[#111118]/35 to-transparent"
+          />
         </div>
 
         <div className="p-6 sm:p-8 -mt-12 relative z-10 space-y-6">
@@ -341,6 +360,23 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
                     <MessageSquare className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
                     <span>Mensaje</span>
                   </button>
+
+                  {!profile.isOwnerAccount && profile.role !== 'OWNER' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!currentUser) {
+                          onOpenAuth?.();
+                          return;
+                        }
+                        setReportModalOpen(true);
+                      }}
+                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      <Flag className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
+                      <span>Reportar usuario</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -353,6 +389,77 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
               )}
               {profile.bio && (
                 <p className="text-sm text-[#E2E8F0] leading-relaxed">{profile.bio}</p>
+              )}
+            </div>
+          )}
+
+          {/* Owner / Admin Inspection Summary */}
+          {(currentUser?.role === 'OWNER' || currentUser?.role === 'admin') && (
+            <div className="rounded-xl border border-[#7C3AED]/30 bg-[#141322] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 text-[#A78BFA]" aria-hidden="true" />
+                  <h2 className="text-xs font-semibold text-white">
+                    Ficha de inspección administrativa
+                  </h2>
+                </div>
+                <span className="font-mono text-[11px] text-[#94A3B8]">
+                  Reportes recibidos: {profile.reportsReceivedCount ?? 0} ({profile.pendingReportsCount ?? 0} activos)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-lg border border-white/[0.06] bg-[#0D0D14] p-2.5">
+                  <span className="block text-[10px] text-[#64748B]">Correo autorizado</span>
+                  <span className="font-mono text-[#E2E8F0] break-all">
+                    {profile.email || 'Protegido'}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-white/[0.06] bg-[#0D0D14] p-2.5">
+                  <span className="block text-[10px] text-[#64748B]">Verificaciones</span>
+                  <span className="text-[#CBD5E1]">
+                    Correo: {profile.emailVerified ? 'Sí' : 'Pendiente'} · Tel:{' '}
+                    {profile.phoneVerified ? 'Sí' : 'No'} · ID:{' '}
+                    {profile.identityVerificationStatus || 'no_verificado'}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-white/[0.06] bg-[#0D0D14] p-2.5">
+                  <span className="block text-[10px] text-[#64748B]">Estado de cuenta</span>
+                  <span
+                    className={
+                      profile.userStatus === 'activo'
+                        ? 'font-medium text-emerald-400'
+                        : 'font-medium text-rose-400'
+                    }
+                  >
+                    {profile.userStatus || 'activo'}
+                    {profile.warningsCount ? ` · ${profile.warningsCount} advertencia(s)` : ''}
+                  </span>
+                </div>
+                <div className="rounded-lg border border-white/[0.06] bg-[#0D0D14] p-2.5">
+                  <span className="block text-[10px] text-[#64748B]">Restricciones activas</span>
+                  <span className="text-[#CBD5E1]">
+                    {profile.restrictedFeatures && profile.restrictedFeatures.length > 0
+                      ? profile.restrictedFeatures.join(', ')
+                      : 'Sin restricciones'}
+                  </span>
+                </div>
+              </div>
+
+              {profile.sanctions && profile.sanctions.length > 0 && (
+                <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                  <p className="text-[11px] font-medium text-[#CBD5E1]">
+                    Historial de sanciones recientes
+                  </p>
+                  <div className="space-y-1 max-h-32 overflow-y-auto">
+                    {profile.sanctions.slice(0, 5).map((s) => (
+                      <p key={s.id} className="text-[11px] text-[#94A3B8]">
+                        <span className="font-mono text-[#A78BFA]">{s.createdAt.slice(0, 10)}</span> ·{' '}
+                        <span className="text-white">{s.type}</span> — {s.reason}
+                      </p>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -461,6 +568,23 @@ export const UserPublicProfile: React.FC<UserPublicProfileProps> = ({
             );
             window.setTimeout(() => setBadgeNotice(null), 4000);
           }}
+        />
+      )}
+
+      {!profile.isOwnerAccount && profile.role !== 'OWNER' && (
+        <ReportUserModal
+          isOpen={reportModalOpen}
+          onClose={() => setReportModalOpen(false)}
+          targetUser={{
+            id: profile.id,
+            name: profile.name,
+            alias: profile.artistAlias || profile.name,
+            avatarUrl: profile.avatarUrl,
+            role: profile.role,
+          }}
+          currentUser={currentUser}
+          onRequireAuth={onOpenAuth}
+          onSubmitted={(msg) => onToast?.(msg)}
         />
       )}
     </section>

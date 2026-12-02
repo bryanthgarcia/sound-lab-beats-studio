@@ -1,5 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, CheckCheck, Heart, MessageCircle, UserPlus, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCheck,
+  CheckCircle2,
+  Flag,
+  Heart,
+  MessageCircle,
+  ShieldAlert,
+  ShieldCheck,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import type { LanguageCode, UserNotification } from '../types';
 import { apiFetch } from '../utils/api';
 import { getTranslations } from '../utils/i18n';
@@ -12,6 +24,8 @@ interface NotificationsModalProps {
   onUnreadCountChange: (count: number) => void;
   onOpenPost: (postId: string) => void;
   onOpenUserProfile: (userId: string, isOwner?: boolean) => void;
+  onOpenAdminReports?: (reportId?: string) => void;
+  onOpenAccount?: () => void;
 }
 
 export const NotificationsModal: React.FC<NotificationsModalProps> = ({
@@ -21,6 +35,8 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   onUnreadCountChange,
   onOpenPost,
   onOpenUserProfile,
+  onOpenAdminReports,
+  onOpenAccount,
 }) => {
   const t = getTranslations(language);
   const [items, setItems] = useState<UserNotification[]>([]);
@@ -81,6 +97,21 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
       );
     }
     onClose();
+    if (notif.type === 'new_user_report' && onOpenAdminReports) {
+      onOpenAdminReports(notif.reportId);
+      return;
+    }
+    if (
+      (notif.type === 'report_received' ||
+        notif.type === 'report_update' ||
+        notif.type === 'account_warning' ||
+        notif.type === 'account_restriction' ||
+        notif.type === 'account_reactivated') &&
+      onOpenAccount
+    ) {
+      onOpenAccount();
+      return;
+    }
     if (notif.postId) {
       onOpenPost(notif.postId);
     } else {
@@ -89,6 +120,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   };
 
   const renderDescription = (n: UserNotification) => {
+    if (n.message) return n.message;
     if (n.type === 'follow') return 'comenzó a seguir tu cuenta.';
     if (n.type === 'like')
       return `dio Me gusta a tu publicación${n.postTitle ? ` "${n.postTitle}"` : ''}.`;
@@ -104,6 +136,15 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   const renderTypeIcon = (type: UserNotification['type']) => {
     if (type === 'like') return <Heart className="h-3.5 w-3.5 text-rose-400" />;
     if (type === 'follow') return <UserPlus className="h-3.5 w-3.5 text-[#60A5FA]" />;
+    if (type === 'new_user_report') return <Flag className="h-3.5 w-3.5 text-rose-400" />;
+    if (type === 'report_received' || type === 'report_update')
+      return <CheckCircle2 className="h-3.5 w-3.5 text-[#60A5FA]" />;
+    if (type === 'account_warning')
+      return <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />;
+    if (type === 'account_restriction')
+      return <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />;
+    if (type === 'account_reactivated')
+      return <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />;
     return <MessageCircle className="h-3.5 w-3.5 text-[#A78BFA]" />;
   };
 
@@ -180,7 +221,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-xs font-semibold text-white">
-                      {n.actorAlias}
+                      {n.title || n.actorAlias}
                     </span>
                     <ArtistBadge
                       isOwnerAccount={n.isActorOwner}

@@ -915,7 +915,7 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
               </h2>
             </div>
             <p className="text-xs text-[#94A3B8]">
-              Las credenciales secretas se leen de forma segura exclusivamente desde variables de entorno del servidor (<code className="text-[#CBD5E1]">.env</code>).
+              Las credenciales se administran de forma segura con cifrado AES-256-GCM y soporte para variables de entorno (<code className="text-[#CBD5E1]">.env</code>).
             </p>
           </div>
           <span
@@ -929,6 +929,20 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
           </span>
         </div>
 
+        {isOwner && (
+          <div className="rounded-xl border border-[#7C3AED]/30 bg-[#7C3AED]/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5">
+              <span className="font-semibold text-white">Configuración y Activación Directa</span>
+              <p className="text-[#DDD6FE]">
+                Para introducir llaves API, activar/desactivar pasarelas, verificar firmas de webhooks y probar conexiones en tiempo real, accede a la pestaña "Integraciones y Servicios".
+              </p>
+            </div>
+            <span className="text-[11px] font-medium text-[#A78BFA] whitespace-nowrap">
+              Pestaña: Integraciones y Servicios
+            </span>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           {paymentProviders.map((prov) => (
             <div
@@ -939,15 +953,26 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
                 <h3 className="font-display text-base font-semibold text-white">
                   {prov.name}
                 </h3>
-                <span
-                  className={`rounded px-2 py-0.5 font-medium ${
-                    prov.configured
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-amber-500/15 text-amber-200'
-                  }`}
-                >
-                  {prov.configured ? 'Credenciales listas' : 'Sin credenciales'}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`rounded px-2 py-0.5 font-medium ${
+                      prov.active !== false
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-zinc-800 text-zinc-400'
+                    }`}
+                  >
+                    {prov.active !== false ? 'Activa' : 'Inactiva'}
+                  </span>
+                  <span
+                    className={`rounded px-2 py-0.5 font-medium ${
+                      prov.configured
+                        ? 'bg-blue-500/15 text-blue-300'
+                        : 'bg-amber-500/15 text-amber-200'
+                    }`}
+                  >
+                    {prov.configured ? 'Configurada' : 'Sin llaves'}
+                  </span>
+                </div>
               </div>
 
               <div className="space-y-1 text-[#94A3B8]">
@@ -1849,6 +1874,7 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
                 <input
                   type="password"
                   required
+                  autoComplete="current-password"
                   value={disable2faPassword}
                   onChange={(e) => setDisable2faPassword(e.target.value)}
                   placeholder="Contraseña actual OWNER"
@@ -1918,6 +1944,7 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
               <input
                 type="password"
                 required
+                autoComplete="current-password"
                 value={currentOwnerPass}
                 onChange={(e) => setCurrentOwnerPass(e.target.value)}
                 className="h-9 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-xs text-white"
@@ -1932,6 +1959,7 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
                   type="password"
                   required
                   minLength={10}
+                  autoComplete="new-password"
                   value={newOwnerPass}
                   onChange={(e) => setNewOwnerPass(e.target.value)}
                   className="h-9 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-xs text-white"
@@ -1945,6 +1973,7 @@ export const AdminFinanceTabs: React.FC<AdminFinanceTabsProps> = ({
                   type="password"
                   required
                   minLength={10}
+                  autoComplete="new-password"
                   value={confirmOwnerPass}
                   onChange={(e) => setConfirmOwnerPass(e.target.value)}
                   className="h-9 w-full rounded-lg border border-white/10 bg-[#09090D] px-3 text-xs text-white"

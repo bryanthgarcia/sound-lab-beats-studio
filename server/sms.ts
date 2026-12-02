@@ -1,3 +1,7 @@
+import { getDb } from './store.ts';
+import type { ServerDatabase } from './store.ts';
+import { getEffectiveSmsConfig } from './integrations.ts';
+
 export interface SmsStatus {
   configured: boolean;
   provider: 'twilio';
@@ -12,15 +16,13 @@ export interface NormalizedPhoneResult {
   error?: string;
 }
 
-export function getSmsStatus(): SmsStatus {
-  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
-  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  const from = (process.env.TWILIO_FROM_NUMBER || '').trim();
-  const configured = Boolean(sid && token && from);
+export function getSmsStatus(db?: ServerDatabase): SmsStatus {
+  const eff = getEffectiveSmsConfig(db || getDb());
+  const from = eff.fromNumber;
   const masked =
     from.length > 4 ? `${from.slice(0, 3)}***${from.slice(-4)}` : from ? '***' : '';
   return {
-    configured,
+    configured: eff.isConfigured && eff.active,
     provider: 'twilio',
     fromNumberMasked: masked,
   };
@@ -93,36 +95,36 @@ export function maskEmailAddress(email: string | undefined): string {
   return `${head}***@${domain}`;
 }
 
-export async function dispatchPlatformSms(params: {
-  toE164: string;
-  body: string;
-}): Promise<{
+export async function dispatchPlatformSms(
+  params: {
+    toE164: string;
+    body: string;
+  },
+  db?: ServerDatabase
+): Promise<{
   ok: boolean;
   status: 'enviado' | 'fallido' | 'no_configurado';
   sid?: string;
   error?: string;
 }> {
-  const status = getSmsStatus();
-  if (!status.configured) {
+  const eff = getEffectiveSmsConfig(db || getDb());
+  if (!eff.isConfigured || !eff.active) {
     return {
       ok: false,
       status: 'no_configurado',
-      error:
-        'El servicio real de SMS (Twilio) aún no está configurado en las variables de entorno del servidor.',
+      error: !eff.isConfigured
+        ? 'El servicio real de SMS (Twilio) no está configurado en el panel del propietario ni en variables de entorno.'
+        : 'El servicio de SMS (Twilio) está desactivado en la configuración.',
     };
   }
 
-  const sid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
-  const token = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  const from = (process.env.TWILIO_FROM_NUMBER || '').trim();
-
   const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(
-    sid
+    eff.accountSid
   )}/Messages.json`;
-  const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+  const auth = Buffer.from(`${eff.accountSid}:${eff.authToken}`).toString('base64');
   const form = new URLSearchParams({
     To: params.toE164,
-    From: from,
+    From: eff.fromNumber,
     Body: params.body,
   });
 

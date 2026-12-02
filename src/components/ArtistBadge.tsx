@@ -7,7 +7,7 @@ import type {
   VendorProfile,
 } from '../types';
 
-export type BadgeType = 'owner' | 'collaborator' | 'enterprise' | 'pro' | 'basic' | null;
+export type BadgeType = 'owner' | 'ruby' | 'collaborator' | 'enterprise' | 'pro' | 'basic' | null;
 
 interface ArtistBadgeProps {
   vendor?:
@@ -81,10 +81,22 @@ export function resolveBadgeType(params: {
 
   if (manual === 'none') return null;
   if (manual === 'owner') return 'owner';
+  if (manual === 'ruby') return 'ruby';
   if (manual === 'collaborator') return 'collaborator';
   if (manual === 'enterprise') return 'enterprise';
   if (manual === 'pro') return 'pro';
   if (manual === 'basic') return 'basic';
+
+  if (
+    (params.user &&
+      'commercialPrivileges' in params.user &&
+      params.user.commercialPrivileges?.isRubyBadge) ||
+    (params.vendor &&
+      'commercialPrivileges' in params.vendor &&
+      params.vendor.commercialPrivileges?.isRubyBadge)
+  ) {
+    return 'ruby';
+  }
 
   if (
     (params.user &&
@@ -156,8 +168,10 @@ const SEAL_PATHS = {
   pro: buildScallopedSealPath(12, 12, 11.4, 9.0, 12),
   // Gold: 14 royal sculpted points
   enterprise: buildScallopedSealPath(12, 12, 11.6, 8.95, 14),
-  // Emerald Collaborator: 15 luminous scalloped waves (circular seal, NOT diamond)
+  // Emerald Collaborator: 15 luminous scalloped waves
   collaborator: buildScallopedSealPath(12, 12, 11.7, 9.0, 15),
+  // Ruby Administrator: 16 regal gemstone petals
+  ruby: buildScallopedSealPath(12, 12, 11.7, 8.9, 16),
   // Owner: 16 fine crystalline crown scallops (rounded seal, NOT diamond shape)
   owner: buildScallopedSealPath(12, 12, 11.8, 9.1, 16),
 };
@@ -264,6 +278,39 @@ export const ArtistBadge: React.FC<ArtistBadgeProps> = ({
           ),
           textClass: 'text-[#7DD3FC]',
           tooltipBorder: 'border-[#38BDF8]/60 bg-[#081628]/95 text-[#E0F2FE]',
+          showSparkles: 2 as const,
+        };
+      case 'ruby':
+        return {
+          title: 'Verificación RUBÍ · Categoría Especial (Básico + Pro + Enterprise · 0% Comisión)',
+          shortLabel: 'RUBÍ',
+          sealPath: SEAL_PATHS.ruby,
+          wrapperAnim: 'slb-badge-ruby',
+          shimmerAnim: 'slb-shimmer-ruby',
+          borderStroke: '#FECDD3',
+          borderWidth: '0.85',
+          innerRingRadius: 7.45,
+          innerRingStroke: 'rgba(255,228,230,0.6)',
+          checkStroke: '#FFFFFF',
+          checkShadow: 'rgba(136, 19, 55, 0.85)',
+          stops: (
+            <>
+              <stop offset="0%" stopColor="#FFF1F2" />
+              <stop offset="22%" stopColor="#FDA4AF" />
+              <stop offset="50%" stopColor="#E11D48" />
+              <stop offset="78%" stopColor="#BE123C" />
+              <stop offset="100%" stopColor="#881337" />
+            </>
+          ),
+          innerStops: (
+            <>
+              <stop offset="0%" stopColor="rgba(255,241,242,0.52)" />
+              <stop offset="52%" stopColor="rgba(251,113,133,0.22)" />
+              <stop offset="100%" stopColor="rgba(136,19,55,0.34)" />
+            </>
+          ),
+          textClass: 'text-[#FB7185]',
+          tooltipBorder: 'border-[#E11D48]/65 bg-[#240711]/95 text-[#FFE4E6]',
           showSparkles: 2 as const,
         };
       case 'collaborator':

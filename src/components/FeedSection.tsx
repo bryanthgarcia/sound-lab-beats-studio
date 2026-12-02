@@ -6,7 +6,6 @@ import {
   Film,
   Music2,
   Plus,
-  Sparkles,
   Users,
   X,
 } from 'lucide-react';
@@ -15,6 +14,7 @@ import { apiFetch } from '../utils/api';
 import { getTranslations } from '../utils/i18n';
 import { FeedComposerModal } from './FeedComposerModal';
 import { FeedPostCard } from './FeedPostCard';
+import { ReelsViewer } from './ReelsViewer';
 
 type FeedTab = 'all' | 'reels' | 'audio' | 'following';
 
@@ -56,6 +56,8 @@ export const FeedSection: React.FC<FeedSectionProps> = ({
   const [hasMore, setHasMore] = useState(false);
   const [total, setTotal] = useState(0);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [reelsFullscreen, setReelsFullscreen] = useState(false);
+  const [reelsModalPostId, setReelsModalPostId] = useState<string | null>(null);
 
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
 
@@ -123,10 +125,40 @@ export const FeedSection: React.FC<FeedSectionProps> = ({
     return () => observer.disconnect();
   }, [hasMore, loadingMore, loading, posts.length, fetchFeedPage]);
 
-  const handleStartPlayback = (postId: string) => {
-    onStopCatalogAudio();
-    onMediaPlayStart(postId);
-  };
+  // Live background polling for videos currently being optimized to MP4 (H.264 + AAC)
+  const processingPostIdsKey = [
+    ...(focusedPost && focusedPost.processingStatus === 'processing' ? [focusedPost.id] : []),
+    ...posts.filter((p) => p.processingStatus === 'processing').map((p) => p.id),
+  ].join(',');
+
+  useEffect(() => {
+    if (!processingPostIdsKey) return;
+    const ids = Array.from(new Set(processingPostIdsKey.split(',').filter(Boolean)));
+    const timer = window.setInterval(async () => {
+      for (const pid of ids) {
+        try {
+          const res = await apiFetch<{ post: FeedPostView }>(`/api/feed/${encodeURIComponent(pid)}`);
+          const updated = res.post;
+          setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+          setFocusedPost((prev) => (prev && prev.id === updated.id ? updated : prev));
+          if (updated.processingStatus === 'ready' && onToast) {
+            onToast('¡Video optimizado a MP4 HD y listo para reproducirse!');
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [processingPostIdsKey, onToast]);
+
+  const handleStartPlayback = useCallback(
+    (postId: string) => {
+      onStopCatalogAudio();
+      onMediaPlayStart(postId);
+    },
+    [onStopCatalogAudio, onMediaPlayStart]
+  );
 
   const handlePostUpdated = (updated: FeedPostView) => {
     setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -140,28 +172,39 @@ export const FeedSection: React.FC<FeedSectionProps> = ({
       setFocusedPost(null);
       if (onClearFocusedPost) onClearFocusedPost();
     }
+    if (reelsModalPostId === postId) {
+      setReelsModalPostId(null);
+    }
   };
 
   const handlePublished = (created: FeedPostView) => {
     setPosts((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
     setTotal((prev) => prev + 1);
-    if (onToast) onToast('¡Publicación gratuita compartida en el Feed / Reels!');
+    if (onToast) {
+      onToast(
+        created.processingStatus === 'processing'
+          ? '¡Publicado! Optimizando video a MP4 HD en segundo plano...'
+          : '¡Publicación gratuita compartida en el Feed / Reels!'
+      );
+    }
   };
 
   const visiblePosts = focusedPost
     ? [focusedPost, ...posts.filter((p) => p.id !== focusedPost.id)]
     : posts;
+  const videoReelsPosts = visiblePosts.filter((p) => p.mediaType === 'video');
 
   return (
-    <section className="mx-auto max-w-4xl px-4 sm:px-6 py-8 sm:py-10 space-y-6">
+    <section
+      className={`mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 ${
+        tab === 'reels' ? 'max-w-5xl' : 'max-w-4xl'
+      }`}
+    >
       {/* Studio Social Header */}
       <div className="rounded-2xl border border-white/[0.08] bg-gradient-to-br from-[#141122] via-[#111118] to-[#0E131D] p-5 sm:p-7 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5 max-w-2xl">
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-              <Sparkles className="h-3 w-3" aria-hidden="true" />
-              <span>{t.feed.eyebrow}</span>
-            </div>
+            <p className="text-xs font-medium text-emerald-300">{t.feed.eyebrow}</p>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
               {t.feed.title}
             </h1>
@@ -291,6 +334,26 @@ export const FeedSection: React.FC<FeedSectionProps> = ({
             <span>{t.feed.createPost}</span>
           </button>
         </div>
+      ) : tab === 'reels' ? (
+        <ReelsViewer
+          posts={videoReelsPosts}
+          initialPostId={focusedPost?.mediaType === 'video' ? focusedPost.id : undefined}
+          currentUser={currentUser}
+          language={language}
+          isFullscreen={reelsFullscreen}
+          hasMore={hasMore}
+          loadingMore={loadingMore}
+          onLoadMore={() => fetchFeedPage(posts.length, true)}
+          onToggleFullscreen={(next) => setReelsFullscreen(next)}
+          onCloseFullscreen={() => setReelsFullscreen(false)}
+          onStartPlayback={handleStartPlayback}
+          activeMediaPostId={activeMediaPostId}
+          onOpenAuth={onOpenAuth}
+          onSelectAuthor={onSelectAuthor}
+          onPostUpdated={handlePostUpdated}
+          onPostDeleted={handlePostDeleted}
+          onToast={onToast}
+        />
       ) : (
         <div className="space-y-6">
           {visiblePosts.map((post) => (
@@ -306,6 +369,7 @@ export const FeedSection: React.FC<FeedSectionProps> = ({
               onPostUpdated={handlePostUpdated}
               onPostDeleted={handlePostDeleted}
               onToast={onToast}
+              onOpenReelsModal={(postId) => setReelsModalPostId(postId)}
               highlight={focusedPost?.id === post.id}
             />
           ))}
@@ -323,6 +387,28 @@ export const FeedSection: React.FC<FeedSectionProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* Immersive Reels Modal launched from any video in Todos / Siguiendo */}
+      {reelsModalPostId && videoReelsPosts.length > 0 && tab !== 'reels' && (
+        <ReelsViewer
+          posts={videoReelsPosts}
+          initialPostId={reelsModalPostId}
+          currentUser={currentUser}
+          language={language}
+          isFullscreen={true}
+          hasMore={hasMore}
+          loadingMore={loadingMore}
+          onLoadMore={() => fetchFeedPage(posts.length, true)}
+          onCloseFullscreen={() => setReelsModalPostId(null)}
+          onStartPlayback={handleStartPlayback}
+          activeMediaPostId={activeMediaPostId}
+          onOpenAuth={onOpenAuth}
+          onSelectAuthor={onSelectAuthor}
+          onPostUpdated={handlePostUpdated}
+          onPostDeleted={handlePostDeleted}
+          onToast={onToast}
+        />
       )}
 
       <FeedComposerModal

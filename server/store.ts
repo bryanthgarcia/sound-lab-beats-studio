@@ -3,13 +3,17 @@ import path from 'node:path';
 import type {
   AccountRecoveryRequest,
   AuditLogEntry,
+  AuthorizedSession,
   CategoryItem,
   CompanyContactConfig,
+  DeletedAccountArchiveItem,
   EmailLogEntry,
   EmailPreferences,
   FeedPost,
   FeedReport,
   GenreItem,
+  IntegrationLogEntry,
+  IntegrationSettings,
   ManualBadgeTier,
   MusicProduct,
   OrderRecord,
@@ -21,17 +25,25 @@ import type {
   PayoutMethod,
   PlatformSettings,
   PrivateMessage,
+  ProductComment,
+  ProfileVisit,
   SellerPlanConfig,
   SupportReport,
   TwoFactorMethod,
   UserAccount,
   UserNotification,
+  UserReport,
+  UserSanctionAction,
   VendorApplication,
   VendorPlanPurchase,
   VendorProfile,
   WalletMovement,
   WithdrawalRequest,
 } from '../src/types.ts';
+import {
+  createDefaultIntegrations,
+  createDatabaseBackup,
+} from './integrations.ts';
 import {
   normalizeSellerPlanTier,
   resolveCommercialPrivileges,
@@ -74,6 +86,13 @@ export interface StoredUser extends UserAccount {
   otpChallenges?: Record<string, OtpChallengeState | null>;
   otpSendHistory?: number[];
   tokenVersion?: number;
+  sessions?: AuthorizedSession[];
+  trustedDevices?: Array<{
+    fingerprint: string;
+    deviceName: string;
+    trustedAt: string;
+    lastUsedAt: string;
+  }>;
 }
 
 export interface StoredDigitalFileMeta {
@@ -121,6 +140,19 @@ export interface ServerDatabase {
   feedReports: FeedReport[];
   notifications: UserNotification[];
   accountRecoveryRequests: AccountRecoveryRequest[];
+  userReports?: UserReport[];
+  userSanctions?: UserSanctionAction[];
+  deletedAccountsArchive?: DeletedAccountArchiveItem[];
+  integrations?: IntegrationSettings;
+  integrationLogs?: IntegrationLogEntry[];
+  profileVisits?: ProfileVisit[];
+  productPlays?: Array<{
+    id: string;
+    productId: string;
+    userId?: string;
+    playedAt: string;
+    durationSec?: number;
+  }>;
 }
 
 export const DEFAULT_EMAIL_PREFERENCES: EmailPreferences = {
@@ -236,6 +268,7 @@ export const DELIVERABLES_DIR = path.resolve(DATA_DIR, 'deliverables');
 export const FEED_MEDIA_DIR = path.resolve(DATA_DIR, 'feed-media');
 export const BACKUPS_DIR = path.resolve(DATA_DIR, 'backups');
 const DB_FILE = path.resolve(DATA_DIR, 'soundlab-store.json');
+export const DB_FILE_PATH = DB_FILE;
 
 const COVER_ASSETS = {
   urban: '/src/assets/images/cover_beat_urban_1795971679007.jpg',
@@ -432,6 +465,8 @@ function createInitialDatabase(): ServerDatabase {
     feedReports: [],
     notifications: [],
     accountRecoveryRequests: [],
+    integrations: createDefaultIntegrations(),
+    integrationLogs: [],
   };
 }
 
@@ -619,7 +654,53 @@ export function computeVendorFollowStats(
   return computeUserFollowStats(targetUserId, db, currentAuthUserId);
 }
 
+export interface SaveDbOptions {
+  authorizedAccountDeletionUserId?: string;
+  allowVerifiedBackupRestore?: boolean;
+  skipAutoBackup?: boolean;
+}
+
 let cachedDb: ServerDatabase | null = null;
+let protectedUsersBaseline = new Map<string, StoredUser>();
+let protectedVendorsBaseline = new Map<string, VendorProfile>();
+let protectedCollectionCounts = {
+  products: 0,
+  feedPosts: 0,
+  orders: 0,
+};
+
+function cloneSnapshot<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export function syncProtectedBaseline(db: ServerDatabase) {
+  protectedUsersBaseline = new Map(
+    (db.users || []).map((u) => [u.id, cloneSnapshot(u)])
+  );
+  protectedVendorsBaseline = new Map(
+    (db.vendors || []).map((v) => [v.id, cloneSnapshot(v)])
+  );
+  protectedCollectionCounts = {
+    products: Array.isArray(db.products) ? db.products.length : 0,
+    feedPosts: Array.isArray(db.feedPosts) ? db.feedPosts.length : 0,
+    orders: Array.isArray(db.orders) ? db.orders.length : 0,
+  };
+}
+
+function getLatestBackupAgeMs(): number {
+  try {
+    if (!fs.existsSync(BACKUPS_DIR)) return Infinity;
+    const files = fs.readdirSync(BACKUPS_DIR).filter((f) => f.endsWith('.json'));
+    let newestMtime = 0;
+    for (const file of files) {
+      const st = fs.statSync(path.join(BACKUPS_DIR, file));
+      if (st.mtimeMs > newestMtime) newestMtime = st.mtimeMs;
+    }
+    return newestMtime > 0 ? Date.now() - newestMtime : Infinity;
+  } catch {
+    return Infinity;
+  }
+}
 
 export function ensureStorageDirs() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -666,6 +747,11 @@ export function getDb(): ServerDatabase {
       if (!Array.isArray(parsed.feedReports)) parsed.feedReports = [];
       if (!Array.isArray(parsed.notifications)) parsed.notifications = [];
       if (!Array.isArray(parsed.accountRecoveryRequests)) parsed.accountRecoveryRequests = [];
+      if (!Array.isArray(parsed.userReports)) parsed.userReports = [];
+      if (!Array.isArray(parsed.userSanctions)) parsed.userSanctions = [];
+      if (!Array.isArray(parsed.deletedAccountsArchive)) parsed.deletedAccountsArchive = [];
+      if (!Array.isArray(parsed.profileVisits)) parsed.profileVisits = [];
+      if (!Array.isArray(parsed.productPlays)) parsed.productPlays = [];
 
       if (!parsed.ownerPasswordHash) {
         parsed.ownerPasswordHash = 'ea996265ce04d0c1259c0ac83670a531:aed6654450c863ebc5916d52a7936783700b7cb7726086e3fffa7f86c213488f20d22be25eb65b85dd27869f27b949213045dd6f8b799bd2b5de3f8166d886e3';
@@ -699,6 +785,48 @@ export function getDb(): ServerDatabase {
           if (u.twoFactorEnabled && !u.twoFactorMethod) {
             u.twoFactorMethod = 'totp';
           }
+          if (!Array.isArray(u.restrictedFeatures)) {
+            u.restrictedFeatures = [];
+          }
+          if (typeof u.warningsCount !== 'number') {
+            u.warningsCount = 0;
+          }
+          if (!u.identityVerificationStatus) {
+            u.identityVerificationStatus = u.role === 'OWNER' ? 'verificado' : 'no_verificado';
+          }
+          if (typeof u.profileViewsEnabled !== 'boolean') {
+            u.profileViewsEnabled = true;
+          }
+          if (typeof u.profileViewsCount !== 'number') {
+            u.profileViewsCount = 0;
+          }
+          if (typeof u.totalLikesReceived !== 'number') {
+            u.totalLikesReceived = 0;
+          }
+        }
+      }
+      if (Array.isArray(parsed.products)) {
+        for (const p of parsed.products) {
+          if (!Array.isArray(p.likes)) p.likes = [];
+          if (!Array.isArray(p.savedBy)) p.savedBy = [];
+          if (!Array.isArray(p.comments)) p.comments = [];
+          if (!Array.isArray(p.shares)) p.shares = [];
+          if (typeof p.viewsCount !== 'number') p.viewsCount = 0;
+          if (typeof p.playsCount !== 'number') p.playsCount = 0;
+          if (typeof p.sharesCount !== 'number') p.sharesCount = p.shares.length;
+          if (typeof p.likesCount !== 'number') p.likesCount = p.likes.length;
+          if (typeof p.commentsCount !== 'number') p.commentsCount = p.comments.length;
+        }
+      }
+      if (Array.isArray(parsed.feedPosts)) {
+        for (const post of parsed.feedPosts) {
+          if (!Array.isArray(post.likes)) post.likes = [];
+          if (!Array.isArray(post.savedBy)) post.savedBy = [];
+          if (!Array.isArray(post.comments)) post.comments = [];
+          if (!Array.isArray(post.shares)) post.shares = [];
+          if (!Array.isArray(post.viewedBy)) post.viewedBy = [];
+          if (typeof post.viewsCount !== 'number') post.viewsCount = post.viewedBy.length;
+          if (typeof post.sharesCount !== 'number') post.sharesCount = post.shares.length;
         }
       }
       if (Array.isArray(parsed.vendors)) {
@@ -740,7 +868,66 @@ export function getDb(): ServerDatabase {
           };
         }
       }
+      if (!parsed.integrations) {
+        parsed.integrations = createDefaultIntegrations();
+      }
+      if (!Array.isArray(parsed.integrationLogs)) {
+        parsed.integrationLogs = [];
+      }
+
+      // Surgical protection: remove any erroneous userReports associated with OWNER accounts
+      // without touching legitimate reports targeting any other users.
+      const ownerUserIds = new Set<string>(['usr-owner']);
+      const ownerEmails = new Set<string>();
+      for (const u of parsed.users || []) {
+        if (u.role === 'OWNER') {
+          ownerUserIds.add(u.id);
+          if (u.email) ownerEmails.add(u.email.toLowerCase());
+        }
+      }
+      for (const v of parsed.vendors || []) {
+        if (v.isOwnerAccount && v.userId) ownerUserIds.add(v.userId);
+      }
+      const removedOwnerReportIds = new Set<string>();
+      const cleanedReports = (parsed.userReports || []).filter((rep) => {
+        const targetsOwner =
+          ownerUserIds.has(rep.reportedUserId) ||
+          rep.reportedRole === 'OWNER' ||
+          (rep.reportedEmail ? ownerEmails.has(rep.reportedEmail.toLowerCase()) : false);
+        if (targetsOwner) {
+          if (rep.id) removedOwnerReportIds.add(rep.id);
+          return false;
+        }
+        return true;
+      });
+      if (removedOwnerReportIds.size > 0) {
+        parsed.userReports = cleanedReports;
+        parsed.notifications = (parsed.notifications || []).filter(
+          (n) => !(n.reportId && removedOwnerReportIds.has(n.reportId))
+        );
+        cachedDb = parsed;
+        syncProtectedBaseline(parsed);
+        try {
+          saveDb(parsed, { skipAutoBackup: true });
+        } catch {
+          // ignore write retry on init
+        }
+        return cachedDb;
+      }
+
       cachedDb = parsed;
+      syncProtectedBaseline(parsed);
+
+      // Ensure a recent verified startup/recovery backup snapshot exists on boot
+      if (getLatestBackupAgeMs() > 30 * 60 * 1000) {
+        try {
+          createDatabaseBackup(parsed, 'startup');
+          lastAutoBackupTime = Date.now();
+        } catch (backupErr) {
+          console.warn('[DataProtection] No se pudo generar snapshot de inicio:', backupErr);
+        }
+      }
+
       return cachedDb;
     } catch (err) {
       // CRITICAL DATA PROTECTION: Never overwrite an existing database file on parse error.
@@ -755,14 +942,140 @@ export function getDb(): ServerDatabase {
     }
   }
   cachedDb = createInitialDatabase();
+  syncProtectedBaseline(cachedDb);
   saveDb(cachedDb);
   return cachedDb;
 }
 
-export function saveDb(db: ServerDatabase) {
+let lastAutoBackupTime = 0;
+
+function isSyntheticUserRecord(u: StoredUser): boolean {
+  const raw = u as unknown as Record<string, unknown>;
+  return Boolean(raw.isBot || raw.isDemo || raw.isFake || raw.isSynthetic);
+}
+
+export function saveDb(db: ServerDatabase, options: SaveDbOptions = {}) {
   ensureStorageDirs();
-  cachedDb = db;
+
+  // Reject any synthetic/bot/demo accounts before persisting
+  if (Array.isArray(db.users)) {
+    const filteredUsers = db.users.filter((u) => !isSyntheticUserRecord(u));
+    if (filteredUsers.length !== db.users.length) {
+      console.warn('[DataProtection] Se bloquearon cuentas ficticias/bot/demo antes de guardar la base de datos.');
+      db.users = filteredUsers;
+    }
+  }
+
+  // CRITICAL ANTI-DATA-LOSS GUARD:
+  // Never permit wiping or dropping existing accounts, OWNER identity, vendors, or collections!
+  if (!options.allowVerifiedBackupRestore) {
+    if (!Array.isArray(db.users)) {
+      db.users = Array.from(protectedUsersBaseline.values()).map((u) => cloneSnapshot(u));
+    }
+    if (protectedUsersBaseline.size > 0) {
+      const currentUserIds = new Set(db.users.map((u) => u.id));
+      for (const [uid, baselineUser] of protectedUsersBaseline.entries()) {
+        const isOwnerUser = baselineUser.role === 'OWNER' || baselineUser.id === 'usr-owner';
+        const isExplicitlyAuthorized =
+          Boolean(options.authorizedAccountDeletionUserId) &&
+          options.authorizedAccountDeletionUserId === uid &&
+          !isOwnerUser;
+
+        if (!currentUserIds.has(uid) && !isExplicitlyAuthorized) {
+          console.error(
+            `[DataProtection] Intento de desaparición de cuenta detectado y bloqueado (${uid} / ${baselineUser.email}). Restaurando cuenta automáticamente.`
+          );
+          db.users.push(cloneSnapshot(baselineUser));
+          currentUserIds.add(uid);
+        } else if (isOwnerUser) {
+          const currentOwner = db.users.find((u) => u.id === uid);
+          if (currentOwner) {
+            currentOwner.role = 'OWNER';
+            currentOwner.emailVerified = true;
+            if (!currentOwner.passwordHash && baselineUser.passwordHash) {
+              currentOwner.passwordHash = baselineUser.passwordHash;
+            }
+          }
+        }
+      }
+    }
+
+    if (!Array.isArray(db.vendors)) {
+      db.vendors = Array.from(protectedVendorsBaseline.values()).map((v) => cloneSnapshot(v));
+    }
+    if (protectedVendorsBaseline.size > 0) {
+      const currentVendorIds = new Set(db.vendors.map((v) => v.id));
+      for (const [vid, baselineVendor] of protectedVendorsBaseline.entries()) {
+        const isExplicitlyAuthorized =
+          Boolean(options.authorizedAccountDeletionUserId) &&
+          options.authorizedAccountDeletionUserId === baselineVendor.userId &&
+          !baselineVendor.isOwnerAccount;
+        if (!currentVendorIds.has(vid) && !isExplicitlyAuthorized) {
+          console.error(
+            `[DataProtection] Intento de desaparición de perfil de vendedor bloqueado (${vid}). Restaurando perfil automáticamente.`
+          );
+          db.vendors.push(cloneSnapshot(baselineVendor));
+          currentVendorIds.add(vid);
+        }
+      }
+    }
+
+    // Protect existing core collections against accidental mass reset
+    if (protectedCollectionCounts.products > 1 && (!Array.isArray(db.products) || db.products.length === 0)) {
+      if (cachedDb?.products && cachedDb.products.length > 0) {
+        console.warn('[DataProtection] Bloqueado vaciado masivo accidental de productos.');
+        db.products = cachedDb.products;
+      }
+    }
+    if (protectedCollectionCounts.feedPosts > 1 && (!Array.isArray(db.feedPosts) || db.feedPosts.length === 0)) {
+      if (cachedDb?.feedPosts && cachedDb.feedPosts.length > 0) {
+        console.warn('[DataProtection] Bloqueado vaciado masivo accidental de publicaciones/Reels.');
+        db.feedPosts = cachedDb.feedPosts;
+      }
+    }
+    if (protectedCollectionCounts.orders > 0 && (!Array.isArray(db.orders) || db.orders.length === 0)) {
+      if (cachedDb?.orders && cachedDb.orders.length > 0) {
+        console.warn('[DataProtection] Bloqueado vaciado accidental del historial de pedidos.');
+        db.orders = cachedDb.orders;
+      }
+    }
+  }
+
+  if (cachedDb && Array.isArray(cachedDb.users) && cachedDb.users.length > 0) {
+    if (!Array.isArray(db.users) || db.users.length === 0) {
+      console.warn('[DataProtection] Intento de guardar base de datos con usuarios vacíos bloqueado. Restaurando usuarios existentes.');
+      db.users = cachedDb.users;
+    }
+  }
+  if (cachedDb && Array.isArray(cachedDb.vendors) && cachedDb.vendors.length > 0) {
+    if (!Array.isArray(db.vendors) || db.vendors.length === 0) {
+      console.warn('[DataProtection] Intento de guardar base de datos con vendedores vacíos bloqueado. Restaurando vendedores existentes.');
+      db.vendors = cachedDb.vendors;
+    }
+  }
+
+  // Periodic automatic snapshot backup (every 60 minutes if active)
+  const now = Date.now();
+  if (!options.skipAutoBackup && now - lastAutoBackupTime > 60 * 60 * 1000) {
+    try {
+      createDatabaseBackup(db, 'auto');
+      lastAutoBackupTime = now;
+    } catch {
+      // ignore
+    }
+  }
+
   const tmpFile = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
+  const serialized = JSON.stringify(db, null, 2);
+  fs.writeFileSync(tmpFile, serialized, 'utf8');
+  // Verify atomic write before swapping live database file
+  const verifiedRaw = fs.readFileSync(tmpFile, 'utf8');
+  const verifiedParsed = JSON.parse(verifiedRaw) as Partial<ServerDatabase>;
+  if (!Array.isArray(verifiedParsed.users) || verifiedParsed.users.length === 0) {
+    throw new Error('[DataProtection] Escritura abortada: el archivo temporal no contiene cuentas de usuario válidas.');
+  }
   fs.renameSync(tmpFile, DB_FILE);
+
+  cachedDb = db;
+  syncProtectedBaseline(db);
 }

@@ -38,11 +38,18 @@ import type {
   WalletMovement,
   WithdrawalRequest,
 } from '../types';
-import { apiFetch } from '../utils/api';
+import {
+  apiFetch,
+  uploadFeedMediaFile,
+  uploadImageFile,
+  validateAudioUploadFile,
+  validateImageUploadFile,
+} from '../utils/api';
 import {
   SUPPORTED_CURRENCIES,
   formatCurrencyTotalsList,
   formatMoney,
+  formatTimeSeconds,
   getCurrencyForCountry,
 } from '../utils/formatters';
 import {
@@ -156,6 +163,7 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
   const [coverUrl, setCoverUrl] = useState(COVER_ASSETS.urban);
   const [audioDemoDataUrl, setAudioDemoDataUrl] = useState<string | undefined>(undefined);
   const [audioFileName, setAudioFileName] = useState<string | null>(null);
+  const [audioUploadPercent, setAudioUploadPercent] = useState<number | null>(null);
   const [digitalFilePayload, setDigitalFilePayload] = useState<{
     base64: string;
     fileName: string;
@@ -176,6 +184,9 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
   const [editPrice, setEditPrice] = useState('');
   const [editCurrency, setEditCurrency] = useState<CurrencyCode>('COP');
   const [editStatus, setEditStatus] = useState<'aprobado' | 'pausado'>('aprobado');
+  const [editAudioDemoUrl, setEditAudioDemoUrl] = useState<string | undefined>(undefined);
+  const [editAudioFileName, setEditAudioFileName] = useState<string | null>(null);
+  const [editAudioUploading, setEditAudioUploading] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Wallet: payout method, identity verification & withdrawal forms
@@ -214,6 +225,9 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
   const [profGenres, setProfGenres] = useState<string[]>([]);
   const [profAvatar, setProfAvatar] = useState('');
   const [profCover, setProfCover] = useState('');
+  const [uploadingPhotoTarget, setUploadingPhotoTarget] = useState<
+    'productCover' | 'profAvatar' | 'profCover' | null
+  >(null);
   const [profSocials, setProfSocials] = useState<SocialLink[]>([]);
   const [newSocialPlatform, setNewSocialPlatform] =
     useState<SocialPlatform>('Instagram');
@@ -319,6 +333,7 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
             ? serviceConditions
             : undefined,
           coverUrl,
+          audioDemoUrl: audioDemoDataUrl,
           audioDemoDataUrl,
           digitalFile: digitalFilePayload,
           description,
@@ -334,6 +349,7 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
       setLyricExcerpt('');
       setAudioDemoDataUrl(undefined);
       setAudioFileName(null);
+      setAudioUploadPercent(null);
       setDigitalFilePayload(null);
       setActiveTab('productos');
       await loadDashboard();
@@ -361,9 +377,12 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
           price: Number(editPrice),
           currency: editCurrency,
           approvalStatus: editStatus,
+          ...(editAudioDemoUrl ? { audioDemoUrl: editAudioDemoUrl } : {}),
         }),
       });
       setEditingProduct(null);
+      setEditAudioDemoUrl(undefined);
+      setEditAudioFileName(null);
       await loadDashboard();
       await onMarketplaceRefresh();
       notify('Producto actualizado.');
@@ -927,6 +946,9 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
           <p className="text-sm text-[#94A3B8]">
             {vendor.isOwnerAccount
               ? 'Cuenta Oficial del Propietario · Comisión de plataforma: 0% (Exención total)'
+              : vendor.commercialPrivileges?.isRubyBadge ||
+                vendor.manualBadgeTier === 'ruby'
+              ? 'Insignia RUBÍ · Niveles desbloqueados: BASIC, PRO y ENTERPRISE · Comisión: 0%'
               : vendor.commercialPrivileges?.isOfficialCollaborator ||
                 vendor.manualBadgeTier === 'collaborator'
               ? `Colaborador de Sound Lab Beats · Niveles desbloqueados: BASIC, PRO y ENTERPRISE · Comisión: 0%`
@@ -1145,6 +1167,9 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
                               setEditStatus(
                                 prod.approvalStatus === 'pausado' ? 'pausado' : 'aprobado'
                               );
+                              setEditAudioDemoUrl(undefined);
+                              setEditAudioFileName(null);
+                              setEditAudioUploading(null);
                             }}
                             aria-label={`Editar ${prod.title}`}
                             className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-white/10 text-[#CBD5E1] hover:border-[#7C3AED] hover:text-white cursor-pointer"
@@ -1355,7 +1380,11 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
                 Imagen de portada
               </label>
               <select
-                value={coverUrl.startsWith('data:') ? 'custom' : coverUrl}
+                value={
+                  coverUrl.startsWith('data:') || coverUrl.startsWith('/api/feed/media/')
+                    ? 'custom'
+                    : coverUrl
+                }
                 onChange={(e) => {
                   if (e.target.value !== 'custom') setCoverUrl(e.target.value);
                 }}
@@ -1366,20 +1395,45 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
                     {p.label}
                   </option>
                 ))}
-                {coverUrl.startsWith('data:') && <option value="custom">Imagen subida</option>}
+                {(coverUrl.startsWith('data:') || coverUrl.startsWith('/api/feed/media/')) && (
+                  <option value="custom">Imagen subida</option>
+                )}
               </select>
               <label className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/20 bg-[#0D0D14] text-xs text-[#CBD5E1] hover:border-[#7C3AED] cursor-pointer">
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Subir imagen</span>
+                <span>
+                  {uploadingPhotoTarget === 'productCover'
+                    ? 'Subiendo imagen...'
+                    : 'Subir imagen (alta resolución)'}
+                </span>
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  disabled={uploadingPhotoTarget !== null}
+                  accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
                   className="hidden"
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
-                    if (file) {
-                      const dataUrl = await readFileAsDataUrl(file);
-                      setCoverUrl(dataUrl);
+                    e.target.value = '';
+                    if (!file) return;
+                    setErrorMsg(null);
+                    const validationError = validateImageUploadFile(file);
+                    if (validationError) {
+                      setErrorMsg(validationError);
+                      return;
+                    }
+                    setUploadingPhotoTarget('productCover');
+                    try {
+                      const uploaded = await uploadImageFile(file);
+                      setCoverUrl(uploaded.url);
+                      notify('Imagen de portada cargada correctamente.');
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'No fue posible subir la imagen de portada.'
+                      );
+                    } finally {
+                      setUploadingPhotoTarget(null);
                     }
                   }}
                 />
@@ -1388,23 +1442,49 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-[#CBD5E1] mb-1.5">
-                Vista previa de audio (.mp3 / .wav)
+                Vista previa de audio (.mp3 / .wav / .m4a)
               </label>
               <label className="inline-flex h-[76px] w-full flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-white/20 bg-[#0D0D14] px-3 text-center text-xs text-[#CBD5E1] hover:border-[#7C3AED] cursor-pointer">
                 <Upload className="h-4 w-4 text-[#A78BFA]" aria-hidden="true" />
                 <span className="truncate max-w-full">
-                  {audioFileName || 'Cargar audio MP3/WAV'}
+                  {audioUploadPercent !== null
+                    ? `Subiendo audio (${audioUploadPercent}%)...`
+                    : audioFileName || 'Cargar audio MP3/WAV/M4A'}
                 </span>
                 <input
                   type="file"
-                  accept="audio/*"
+                  disabled={audioUploadPercent !== null}
+                  accept="audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/mp4,audio/aac,audio/*,.mp3,.wav,.ogg,.m4a,.aac"
                   className="hidden"
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
-                    if (file) {
-                      const dataUrl = await readFileAsDataUrl(file);
-                      setAudioDemoDataUrl(dataUrl);
+                    e.target.value = '';
+                    if (!file) return;
+                    setErrorMsg(null);
+                    const validationErr = validateAudioUploadFile(file);
+                    if (validationErr) {
+                      setErrorMsg(validationErr);
+                      return;
+                    }
+                    setAudioUploadPercent(0);
+                    try {
+                      const uploaded = await uploadFeedMediaFile(file, 'audio', (pct) => {
+                        setAudioUploadPercent(pct);
+                      });
+                      setAudioDemoDataUrl(uploaded.url);
                       setAudioFileName(file.name);
+                      if (uploaded.durationSec && uploaded.durationSec > 0) {
+                        setDurationLabel(formatTimeSeconds(uploaded.durationSec));
+                      }
+                      notify('Vista previa de audio cargada y lista para reproducirse.');
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'No fue posible subir la vista previa de audio.'
+                      );
+                    } finally {
+                      setAudioUploadPercent(null);
                     }
                   }}
                 />
@@ -1941,10 +2021,12 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
                   plan.active &&
                   plan.tier !== 'FREE' &&
                   !isTierUnlocked &&
+                  !vendorPrivs.isRubyBadge &&
                   !vendorPrivs.isOfficialCollaborator &&
                   !vendor.isOwnerAccount &&
                   price > 0 &&
                   Boolean(gatewayInfo?.configured) &&
+                  gatewayInfo?.active !== false &&
                   gatewaySupportsCurrency;
 
                 const badgeInclusionText =
@@ -1990,7 +2072,9 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
                         {plan.tier === 'FREE'
                           ? 'Sin costo de activación'
                           : isUnlockedByBadgeOrCollaborator
-                          ? vendorPrivs.isOfficialCollaborator
+                          ? vendorPrivs.isRubyBadge
+                            ? 'Incluido por Insignia RUBÍ (0% com.)'
+                            : vendorPrivs.isOfficialCollaborator
                             ? 'Incluido por estatus Colaborador Oficial (0% com.)'
                             : 'Desbloqueado sin costo por insignia del Owner'
                           : 'Pago único · sin renovación automática'}
@@ -2093,36 +2177,88 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-[#CBD5E1] mb-1">
-                Foto de perfil (avatar)
+                Foto de perfil (avatar · PNG, JPG, WebP)
               </label>
               <label className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-white/20 bg-[#09090D] text-xs text-[#CBD5E1] hover:border-[#7C3AED] cursor-pointer">
                 <Upload className="h-3.5 w-3.5" />
-                <span>Subir foto de perfil</span>
+                <span>
+                  {uploadingPhotoTarget === 'profAvatar'
+                    ? 'Subiendo foto de perfil...'
+                    : 'Subir foto de perfil'}
+                </span>
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  disabled={uploadingPhotoTarget !== null}
+                  accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
                   className="hidden"
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
-                    if (file) setProfAvatar(await readFileAsDataUrl(file));
+                    e.target.value = '';
+                    if (!file) return;
+                    setErrorMsg(null);
+                    const validationError = validateImageUploadFile(file);
+                    if (validationError) {
+                      setErrorMsg(validationError);
+                      return;
+                    }
+                    setUploadingPhotoTarget('profAvatar');
+                    try {
+                      const uploaded = await uploadImageFile(file);
+                      setProfAvatar(uploaded.url);
+                      notify('Foto de perfil lista para guardar.');
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'No fue posible subir la foto de perfil.'
+                      );
+                    } finally {
+                      setUploadingPhotoTarget(null);
+                    }
                   }}
                 />
               </label>
             </div>
             <div>
               <label className="block text-xs font-medium text-[#CBD5E1] mb-1">
-                Foto de portada (banner)
+                Foto de portada (banner · PNG, JPG, WebP)
               </label>
               <label className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-white/20 bg-[#09090D] text-xs text-[#CBD5E1] hover:border-[#7C3AED] cursor-pointer">
                 <Upload className="h-3.5 w-3.5" />
-                <span>Subir foto de portada</span>
+                <span>
+                  {uploadingPhotoTarget === 'profCover'
+                    ? 'Subiendo foto de portada...'
+                    : 'Subir foto de portada'}
+                </span>
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  disabled={uploadingPhotoTarget !== null}
+                  accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
                   className="hidden"
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
-                    if (file) setProfCover(await readFileAsDataUrl(file));
+                    e.target.value = '';
+                    if (!file) return;
+                    setErrorMsg(null);
+                    const validationError = validateImageUploadFile(file);
+                    if (validationError) {
+                      setErrorMsg(validationError);
+                      return;
+                    }
+                    setUploadingPhotoTarget('profCover');
+                    try {
+                      const uploaded = await uploadImageFile(file);
+                      setProfCover(uploaded.url);
+                      notify('Foto de portada lista para guardar.');
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'No fue posible subir la foto de portada.'
+                      );
+                    } finally {
+                      setUploadingPhotoTarget(null);
+                    }
                   }}
                 />
               </label>
@@ -2436,6 +2572,57 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
               </select>
             </div>
 
+            <div>
+              <label className="block text-xs text-[#CBD5E1] mb-1">
+                Vista previa de audio (.mp3 / .wav / .m4a)
+              </label>
+              <label className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-white/20 bg-[#09090D] px-3 text-xs text-[#CBD5E1] hover:border-[#7C3AED] cursor-pointer">
+                <Upload className="h-3.5 w-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {editAudioUploading !== null
+                    ? `Subiendo audio (${editAudioUploading}%)...`
+                    : editAudioFileName
+                    ? `Nuevo audio listo: ${editAudioFileName}`
+                    : editingProduct.audioDemoUrl
+                    ? 'Reemplazar audio demo actual'
+                    : 'Cargar audio demo (.mp3 / .wav)'}
+                </span>
+                <input
+                  type="file"
+                  disabled={editAudioUploading !== null}
+                  accept="audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/mp4,audio/aac,audio/*,.mp3,.wav,.ogg,.m4a,.aac"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setErrorMsg(null);
+                    const validationErr = validateAudioUploadFile(file);
+                    if (validationErr) {
+                      setErrorMsg(validationErr);
+                      return;
+                    }
+                    setEditAudioUploading(0);
+                    try {
+                      const uploaded = await uploadFeedMediaFile(file, 'audio', (pct) => {
+                        setEditAudioUploading(pct);
+                      });
+                      setEditAudioDemoUrl(uploaded.url);
+                      setEditAudioFileName(file.name);
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'No fue posible subir el archivo de audio.'
+                      );
+                    } finally {
+                      setEditAudioUploading(null);
+                    }
+                  }}
+                />
+              </label>
+            </div>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -2446,7 +2633,8 @@ export const VendorPanel: React.FC<VendorPanelProps> = ({
               </button>
               <button
                 type="submit"
-                className="h-10 rounded-lg bg-[#7C3AED] px-5 text-sm font-medium text-white hover:bg-[#6D28D9] cursor-pointer"
+                disabled={editAudioUploading !== null}
+                className="h-10 rounded-lg bg-[#7C3AED] px-5 text-sm font-medium text-white hover:bg-[#6D28D9] disabled:opacity-60 cursor-pointer"
               >
                 Guardar
               </button>

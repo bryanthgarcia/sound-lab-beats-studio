@@ -46,6 +46,27 @@ export const SavedPostsView: React.FC<SavedPostsViewProps> = ({
       .finally(() => setLoading(false));
   }, [currentUser?.id]);
 
+  const processingIdsKey = posts
+    .filter((p) => p.processingStatus === 'processing')
+    .map((p) => p.id)
+    .join(',');
+
+  useEffect(() => {
+    if (!processingIdsKey) return;
+    const ids = processingIdsKey.split(',').filter(Boolean);
+    const timer = window.setInterval(async () => {
+      for (const pid of ids) {
+        try {
+          const res = await apiFetch<{ post: FeedPostView }>(`/api/feed/${encodeURIComponent(pid)}`);
+          setPosts((prev) => prev.map((p) => (p.id === res.post.id ? res.post : p)));
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [processingIdsKey]);
+
   return (
     <section className="mx-auto max-w-4xl px-4 sm:px-6 py-8 sm:py-10 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">

@@ -3,6 +3,7 @@ import type { EmailLogEntry } from '../src/types.ts';
 import { getDb, saveDb } from './store.ts';
 import type { ServerDatabase, StoredUser } from './store.ts';
 import { signEmailActionToken } from './security.ts';
+import { getEffectiveSmtpConfig } from './integrations.ts';
 
 export interface SmtpStatus {
   configured: boolean;
@@ -21,22 +22,16 @@ export function getAppBaseUrl(): string {
   return 'http://localhost:3000';
 }
 
-export function getSmtpStatus(): SmtpStatus {
-  const host = (process.env.SMTP_HOST || '').trim();
-  const port = Number(process.env.SMTP_PORT || '587') || 587;
-  const secure =
-    process.env.SMTP_SECURE === 'true' || port === 465;
-  const user = (process.env.SMTP_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || '').trim();
-  const from = (process.env.SMTP_FROM || user || '').trim();
-
+export function getSmtpStatus(db?: ServerDatabase): SmtpStatus {
+  const currentDb = db || getDb();
+  const eff = getEffectiveSmtpConfig(currentDb);
   return {
-    configured: Boolean(host && user && pass && from),
-    host,
-    port,
-    secure,
-    from,
-    userConfigured: Boolean(user && pass),
+    configured: eff.isConfigured && eff.active,
+    host: eff.host,
+    port: eff.port,
+    secure: eff.secure,
+    from: eff.fromEmail || eff.user,
+    userConfigured: Boolean(eff.user && eff.pass),
   };
 }
 
@@ -201,12 +196,13 @@ export async function dispatchPlatformEmail(params: {
     )}`;
   }
 
-  const smtp = getSmtpStatus();
+  const eff = getEffectiveSmtpConfig(db);
   const nowIso = new Date().toISOString();
 
-  if (!smtp.configured) {
-    const errMsg =
-      'SMTP no configurado en el servidor (define SMTP_HOST, SMTP_USER, SMTP_PASS y SMTP_FROM).';
+  if (!eff.isConfigured || !eff.active) {
+    const errMsg = !eff.isConfigured
+      ? 'Servicio de correo SMTP no configurado en el panel del propietario ni en variables de entorno.'
+      : 'Servicio de correo SMTP desactivado en el panel de configuración.';
     const entry: EmailLogEntry = {
       id: `eml-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       recipient,
@@ -247,17 +243,20 @@ export async function dispatchPlatformEmail(params: {
 
   try {
     const transporter = nodemailer.createTransport({
-      host: smtp.host,
-      port: smtp.port,
-      secure: smtp.secure,
+      host: eff.host,
+      port: eff.port,
+      secure: eff.secure,
       auth: {
-        user: (process.env.SMTP_USER || '').trim(),
-        pass: (process.env.SMTP_PASS || '').trim(),
+        user: eff.user,
+        pass: eff.pass,
+      },
+      tls: {
+        rejectUnauthorized: false,
       },
     });
 
     const info = await transporter.sendMail({
-      from: smtp.from,
+      from: `"${eff.fromName || 'Sound Lab Beats'}" <${eff.fromEmail || eff.user}>`,
       to: recipient,
       subject: params.subject,
       text: textLines,

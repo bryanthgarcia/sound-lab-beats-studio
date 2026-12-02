@@ -345,6 +345,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                         : prov === 'stripe'
                         ? 'Stripe'
                         : 'PayPal';
+                    const isAvailable = Boolean(info?.configured && info?.active !== false);
                     return (
                       <button
                         key={prov}
@@ -355,15 +356,26 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                         }}
                         className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
                           selectedProvider === prov
-                            ? 'border-[#7C3AED] bg-[#7C3AED]/20 text-white'
-                            : 'border-white/10 bg-[#09090D] text-[#94A3B8] hover:text-white'
+                            ? 'border-[#7C3AED] bg-[#7C3AED]/20 text-white shadow-sm'
+                            : isAvailable
+                            ? 'border-white/10 bg-[#09090D] text-[#94A3B8] hover:text-white'
+                            : 'border-white/[0.05] bg-[#09090D]/50 text-[#64748B] opacity-60'
                         }`}
                       >
-                        <span className="text-xs font-semibold">{label}</span>
+                        <div className="flex items-center gap-1">
+                          <span className="text-xs font-semibold">{label}</span>
+                          {!isAvailable && (
+                            <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 font-normal">
+                              Inactivo
+                            </span>
+                          )}
+                        </div>
                         <span className="text-[10px]">
-                          {info?.configured
+                          {isAvailable && info
                             ? info.supportedCurrencies.join(' · ')
-                            : 'Sin credenciales'}
+                            : !info?.configured
+                            ? 'Sin credenciales'
+                            : 'Desactivado'}
                         </span>
                       </button>
                     );
@@ -400,6 +412,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
             <div className="grid grid-cols-1 gap-2">
               <input
                 type="text"
+                name="buyerName"
+                autoComplete="name"
                 required
                 value={buyerName}
                 onChange={(e) => setBuyerName(e.target.value)}
@@ -410,6 +424,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="email"
+                  name="buyerEmail"
+                  autoComplete="email"
                   required
                   value={buyerEmail}
                   onChange={(e) => setBuyerEmail(e.target.value)}
@@ -457,7 +473,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 submitting ||
                 !singleRealCurrency ||
                 !currencySupportedByProvider ||
-                !selectedProviderMeta?.configured
+                !selectedProviderMeta?.configured ||
+                selectedProviderMeta?.active === false
               }
               className="w-full inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-[#7C3AED] text-sm font-medium text-white hover:bg-[#6D28D9] disabled:opacity-50 transition-colors cursor-pointer"
             >

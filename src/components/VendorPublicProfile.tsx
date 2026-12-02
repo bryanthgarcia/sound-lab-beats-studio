@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Award, Disc3, Mail, MapPin, MessageSquare, Phone, ShieldCheck, UserCheck, UserPlus, X } from 'lucide-react';
+import { ArrowLeft, Award, Disc3, Flag, Mail, MapPin, MessageSquare, Phone, ShieldCheck, UserCheck, UserPlus, X } from 'lucide-react';
 import type { LanguageCode, MusicProduct, UserAccount, VendorProfile } from '../types';
 import { apiFetch } from '../utils/api';
 import { formatMoney } from '../utils/formatters';
@@ -8,6 +8,7 @@ import { AuthorFeedList } from './AuthorFeedList';
 import { BadgeManagerModal } from './BadgeManagerModal';
 import { FollowListModal } from './FollowListModal';
 import { ProductCard } from './ProductCard';
+import { ReportUserModal } from './ReportUserModal';
 import { SocialLinksBar } from './SocialLinksBar';
 
 interface VendorPublicProfileProps {
@@ -76,6 +77,7 @@ export const VendorPublicProfile: React.FC<VendorPublicProfileProps> = ({
   const [modalTab, setModalTab] = useState<'followers' | 'following' | null>(null);
   const [licensesModalOpen, setLicensesModalOpen] = useState(false);
   const [badgeModalOpen, setBadgeModalOpen] = useState(false);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
   const [badgeNotice, setBadgeNotice] = useState<string | null>(null);
 
   // Sync when vendor prop changes
@@ -336,6 +338,22 @@ export const VendorPublicProfile: React.FC<VendorPublicProfileProps> = ({
                     <MessageSquare className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
                     <span>Mensaje</span>
                   </button>
+                  {!vendor.isOwnerAccount && vendor.userId !== 'usr-owner' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!currentUser) {
+                          onOpenAuth?.();
+                          return;
+                        }
+                        setReportModalOpen(true);
+                      }}
+                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      <Flag className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
+                      <span>Reportar usuario</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -562,6 +580,23 @@ export const VendorPublicProfile: React.FC<VendorPublicProfileProps> = ({
             );
             window.setTimeout(() => setBadgeNotice(null), 4000);
           }}
+        />
+      )}
+
+      {!vendor.isOwnerAccount && vendor.userId !== 'usr-owner' && (
+        <ReportUserModal
+          isOpen={reportModalOpen}
+          onClose={() => setReportModalOpen(false)}
+          targetUser={{
+            id: vendor.userId,
+            name: vendor.producerName,
+            alias: vendor.producerName,
+            avatarUrl: vendor.avatarUrl,
+            role: 'vendedor',
+          }}
+          currentUser={currentUser}
+          onRequireAuth={onOpenAuth}
+          onSubmitted={(msg) => onToast?.(msg)}
         />
       )}
     </section>

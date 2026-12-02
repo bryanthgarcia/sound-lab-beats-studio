@@ -14,7 +14,16 @@ import type {
   FeedPostView,
   LanguageCode,
 } from '../types';
-import { apiFetch, uploadFeedMediaFile } from '../utils/api';
+import {
+  apiFetch,
+  formatFileSizeLabel,
+  MAX_FEED_VIDEO_DURATION_SEC,
+  uploadFeedMediaFile,
+  validateAudioUploadFile,
+  validateImageUploadFile,
+  validateVideoUploadFile,
+  type UploadProgressInfo,
+} from '../utils/api';
 import { getTranslations } from '../utils/i18n';
 
 interface FeedComposerModalProps {
@@ -54,6 +63,8 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
   const [categoryTag, setCategoryTag] = useState<string>('Reel');
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadDetails, setUploadDetails] = useState<UploadProgressInfo | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -89,14 +100,10 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
     setErrorMsg(null);
     if (!file) return;
 
-    const maxBytes = mediaType === 'video' ? 60 * 1024 * 1024 : 25 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      const mb = Math.round(maxBytes / (1024 * 1024));
-      setErrorMsg(
-        `El archivo supera el límite máximo permitido de ${mb} MB para ${
-          mediaType === 'video' ? 'video' : 'audio'
-        }.`
-      );
+    const validationErr =
+      mediaType === 'video' ? validateVideoUploadFile(file) : validateAudioUploadFile(file);
+    if (validationErr) {
+      setErrorMsg(validationErr);
       return;
     }
 
@@ -110,8 +117,12 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
     el.onloadedmetadata = () => {
       const dur = Math.round(el.duration || 0);
       setMediaDurationSec(dur > 0 ? dur : undefined);
-      if (mediaType === 'video' && dur > 300) {
-        setErrorMsg('El video supera los 5 minutos permitidos (300 segundos).');
+      if (mediaType === 'video' && dur > MAX_FEED_VIDEO_DURATION_SEC) {
+        const mins = Math.floor(dur / 60);
+        const secs = String(dur % 60).padStart(2, '0');
+        setErrorMsg(
+          `El video dura ${mins}:${secs} y supera la duración máxima permitida de 5 minutos (5:00). Recórtalo antes de subirlo.`
+        );
       } else if (mediaType === 'audio' && dur > 600) {
         setErrorMsg('El audio supera los 10 minutos permitidos (600 segundos).');
       }
@@ -122,8 +133,9 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
   const handleSelectCover = (file: File | undefined) => {
     setErrorMsg(null);
     if (!file) return;
-    if (file.size > 8 * 1024 * 1024) {
-      setErrorMsg('La portada supera el límite máximo de 8 MB.');
+    const validationErr = validateImageUploadFile(file);
+    if (validationErr) {
+      setErrorMsg(validationErr);
       return;
     }
     if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl);
@@ -140,8 +152,27 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
       setErrorMsg('Selecciona un archivo de video o audio antes de publicar.');
       return;
     }
-    if (mediaType === 'video' && mediaDurationSec && mediaDurationSec > 300) {
-      setErrorMsg('El video supera los 5 minutos máximos permitidos.');
+    const mediaErr =
+      mediaType === 'video'
+        ? validateVideoUploadFile(mediaFile)
+        : validateAudioUploadFile(mediaFile);
+    if (mediaErr) {
+      setErrorMsg(mediaErr);
+      return;
+    }
+    if (coverFile) {
+      const coverErr = validateImageUploadFile(coverFile);
+      if (coverErr) {
+        setErrorMsg(coverErr);
+        return;
+      }
+    }
+    if (mediaType === 'video' && mediaDurationSec && mediaDurationSec > MAX_FEED_VIDEO_DURATION_SEC) {
+      const mins = Math.floor(mediaDurationSec / 60);
+      const secs = String(mediaDurationSec % 60).padStart(2, '0');
+      setErrorMsg(
+        `El video dura ${mins}:${secs} y supera la duración máxima permitida de 5 minutos (5:00).`
+      );
       return;
     }
     if (mediaType === 'audio' && mediaDurationSec && mediaDurationSec > 600) {
@@ -150,10 +181,18 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
     }
 
     setSubmitting(true);
+    setUploadProgress(0);
+    setUploadDetails(null);
     try {
       const uploadedMedia = await uploadFeedMediaFile(
         mediaFile,
-        mediaType === 'video' ? 'video' : 'audio'
+        mediaType === 'video' ? 'video' : 'audio',
+        {
+          onDetailedProgress: (info) => {
+            setUploadProgress(info.percent);
+            setUploadDetails(info);
+          },
+        }
       );
       let uploadedCoverUrl: string | undefined;
       if (coverFile) {
@@ -191,6 +230,8 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
       );
     } finally {
       setSubmitting(false);
+      setUploadProgress(null);
+      setUploadDetails(null);
     }
   };
 
@@ -263,39 +304,61 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#7C3AED]/45 bg-[#151524] p-4 text-center hover:border-[#7C3AED] transition-colors cursor-pointer">
               <Upload className="h-5 w-5 text-[#A78BFA]" />
-              <span className="text-xs font-medium text-white">
-                {mediaFile ? mediaFile.name : t.feed.selectMediaFile}
+              <span className="text-xs font-medium text-white truncate max-w-full">
+                {mediaFile
+                  ? `${mediaFile.name} (${formatFileSizeLabel(mediaFile.size)})`
+                  : t.feed.selectMediaFile}
               </span>
               <span className="text-[11px] text-[#94A3B8]">
                 {mediaType === 'video'
-                  ? 'MP4, WebM, MOV (máx. 60 MB)'
-                  : 'MP3, WAV, OGG, M4A, AAC (máx. 25 MB)'}
+                  ? 'MP4, WebM, MOV · Máx. 5 minutos · Optimización automática a MP4 H.264/AAC'
+                  : 'MP3, WAV, OGG, M4A, AAC · Calidad original'}
               </span>
+              {mediaType === 'video' && mediaDurationSec ? (
+                <span
+                  className={`text-[11px] font-mono tabular-nums ${
+                    mediaDurationSec > MAX_FEED_VIDEO_DURATION_SEC
+                      ? 'text-rose-300'
+                      : 'text-emerald-300'
+                  }`}
+                >
+                  Duración detectada: {Math.floor(mediaDurationSec / 60)}:
+                  {String(mediaDurationSec % 60).padStart(2, '0')} / 5:00 máx.
+                </span>
+              ) : null}
               <input
                 type="file"
                 accept={
                   mediaType === 'video'
-                    ? 'video/mp4,video/webm,video/quicktime'
+                    ? 'video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov'
                     : 'audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/mp4,audio/aac'
                 }
                 className="hidden"
-                onChange={(e) => handleSelectMedia(e.target.files?.[0])}
+                onChange={(e) => {
+                  handleSelectMedia(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
               />
             </label>
 
             <label className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/15 bg-[#13131E] p-4 text-center hover:border-[#60A5FA]/60 transition-colors cursor-pointer">
               <ImageIcon className="h-5 w-5 text-[#60A5FA]" />
-              <span className="text-xs font-medium text-white">
-                {coverFile ? coverFile.name : t.feed.selectCoverFile}
+              <span className="text-xs font-medium text-white truncate max-w-full">
+                {coverFile
+                  ? `${coverFile.name} (${formatFileSizeLabel(coverFile.size)})`
+                  : t.feed.selectCoverFile}
               </span>
               <span className="text-[11px] text-[#94A3B8]">
-                JPG, PNG, WebP (máx. 8 MB)
+                JPG, PNG, WebP · Alta resolución
               </span>
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
                 className="hidden"
-                onChange={(e) => handleSelectCover(e.target.files?.[0])}
+                onChange={(e) => {
+                  handleSelectCover(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
               />
             </label>
           </div>
@@ -381,6 +444,40 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
 
           <p className="text-[11px] text-[#94A3B8] leading-relaxed">{t.feed.limitsNote}</p>
 
+          {submitting && uploadProgress !== null && (
+            <div className="rounded-xl border border-[#7C3AED]/35 bg-[#151324] p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-white">
+                  {uploadDetails?.phase === 'assembling'
+                    ? 'Procesando y verificando archivo en calidad original...'
+                    : uploadDetails?.retrying
+                    ? 'Conexión inestable · reintentando fragmento sin perder progreso...'
+                    : uploadDetails?.resumed
+                    ? 'Reanudando subida desde el último fragmento guardado...'
+                    : 'Subiendo archivo por fragmentos...'}
+                </span>
+                <span className="font-mono text-[#A78BFA] tabular-nums">
+                  {uploadProgress}%
+                  {uploadDetails
+                    ? ` · ${formatFileSizeLabel(uploadDetails.loadedBytes)} / ${formatFileSizeLabel(uploadDetails.totalBytes)}`
+                    : ''}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#7C3AED] to-[#60A5FA] transition-all duration-200"
+                  style={{ width: `${Math.min(100, Math.max(0, uploadProgress))}%` }}
+                />
+              </div>
+              {uploadDetails && uploadDetails.totalChunks > 1 && (
+                <p className="text-[11px] text-[#94A3B8]">
+                  Fragmento {Math.min(uploadDetails.totalChunks, Math.max(1, uploadDetails.currentChunk))} de{' '}
+                  {uploadDetails.totalChunks}. Si falla internet, presiona «Publicar ahora» para continuar desde este punto.
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Footer Submit */}
           <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/10">
             <button
@@ -393,11 +490,22 @@ export const FeedComposerModal: React.FC<FeedComposerModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting || !mediaFile}
+              disabled={
+                submitting ||
+                !mediaFile ||
+                (mediaType === 'video' &&
+                  Boolean(mediaDurationSec && mediaDurationSec > MAX_FEED_VIDEO_DURATION_SEC))
+              }
               className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#7C3AED] px-5 text-xs sm:text-sm font-semibold text-white hover:bg-[#6D28D9] disabled:opacity-50 cursor-pointer shadow-lg"
             >
               <Sparkles className="h-4 w-4" aria-hidden="true" />
-              <span>{submitting ? t.feed.publishing : t.feed.publish}</span>
+              <span>
+                {submitting
+                  ? uploadProgress !== null && uploadProgress < 100
+                    ? `Subiendo (${uploadProgress}%)...`
+                    : t.feed.publishing
+                  : t.feed.publish}
+              </span>
             </button>
           </div>
         </form>

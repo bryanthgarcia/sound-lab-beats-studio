@@ -117,6 +117,15 @@
   }
 }
 
+@keyframes slb-ruby-glow {
+  0%, 100% {
+    filter: drop-shadow(0 0 4px rgba(244, 63, 94, 0.6)) drop-shadow(0 0 8px rgba(190, 18, 60, 0.38));
+  }
+  50% {
+    filter: drop-shadow(0 0 7px rgba(253, 164, 175, 0.9)) drop-shadow(0 0 12px rgba(225, 29, 72, 0.7));
+  }
+}
+
 .slb-badge-bronze {
   animation: slb-bronze-breathe 5.5s ease-in-out infinite;
 }
@@ -131,6 +140,10 @@
 
 .slb-badge-emerald {
   animation: slb-emerald-glow 3s ease-in-out infinite;
+}
+
+.slb-badge-ruby {
+  animation: slb-ruby-glow 2.9s ease-in-out infinite;
 }
 
 .slb-badge-diamond {
@@ -151,6 +164,10 @@
 
 .slb-shimmer-emerald {
   animation: slb-sweep-fast 3.1s ease-in-out infinite;
+}
+
+.slb-shimmer-ruby {
+  animation: slb-sweep-fast 3s ease-in-out infinite;
 }
 
 .slb-shimmer-diamond {

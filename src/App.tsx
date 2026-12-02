@@ -51,16 +51,59 @@ import type {
   VendorApplication,
   VendorProfile,
 } from './types';
-import { apiFetch, getAuthToken, logoutSession, setAuthToken } from './utils/api';
-import { audioEngine } from './utils/audioEngine';
+import { ApiError, apiFetch, logoutSession, setAuthToken } from './utils/api';
+import {
+  audioEngine,
+  getPreferredMediaMuted,
+  getPreferredMediaVolume,
+} from './utils/audioEngine';
 import { SUPPORTED_CURRENCIES, getCurrencyForCountry } from './utils/formatters';
 import { getTranslations } from './utils/i18n';
 
+const PERSISTABLE_SECTIONS: ActiveSection[] = [
+  'inicio',
+  'tienda',
+  'feed',
+  'guardados',
+  'vendedores',
+  'mi-cuenta',
+  'admin',
+  'contacto',
+];
+
+function getInitialSectionFromUrl(): ActiveSection {
+  if (typeof window === 'undefined') return 'inicio';
+  const params = new URLSearchParams(window.location.search);
+  const sec = params.get('sec') as ActiveSection | null;
+  if (sec && PERSISTABLE_SECTIONS.includes(sec)) {
+    return sec;
+  }
+  return 'inicio';
+}
+
+function syncSectionToUrl(section: ActiveSection) {
+  if (typeof window === 'undefined') return;
+  const params = new URLSearchParams(window.location.search);
+  // Keep deep-link views clean when navigating top-level sections
+  params.delete('perfil');
+  params.delete('usuario');
+  params.delete('post');
+  if (PERSISTABLE_SECTIONS.includes(section) && section !== 'inicio') {
+    params.set('sec', section);
+  } else {
+    params.delete('sec');
+  }
+  const qs = params.toString();
+  const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+  window.history.replaceState({}, '', nextUrl);
+}
+
 export default function App() {
-  const [activeSection, setActiveSection] = useState<ActiveSection>('inicio');
+  const [activeSection, setActiveSection] = useState<ActiveSection>(getInitialSectionFromUrl);
   const [selectedVendorId, setSelectedVendorId] = useState<string | null>(null);
   const [selectedPublicUserId, setSelectedPublicUserId] = useState<string | null>(null);
   const [adminActiveTab, setAdminActiveTab] = useState<AdminTab>('resumen');
+  const [focusedAdminReportId, setFocusedAdminReportId] = useState<string | null>(null);
   const [profileReturnContext, setProfileReturnContext] = useState<
     | { type: 'admin' }
     | { type: 'feed' }
@@ -102,6 +145,7 @@ export default function App() {
 
   // Auth & User state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [isRestoringSession, setIsRestoringSession] = useState(true);
   const [currentVendorProfile, setCurrentVendorProfile] = useState<VendorProfile | null>(
     null
   );
@@ -159,8 +203,9 @@ export default function App() {
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [audioProgress, setAudioProgress] = useState(0);
   const [audioElapsed, setAudioElapsed] = useState(0);
-  const [audioDuration, setAudioDuration] = useState(24);
-  const [audioVolume, setAudioVolume] = useState(0.72);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [audioVolume, setAudioVolume] = useState(() => getPreferredMediaVolume(0.8));
+  const [isAudioMuted, setIsAudioMuted] = useState(() => getPreferredMediaMuted(false));
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const t = getTranslations(language);
@@ -199,34 +244,73 @@ export default function App() {
           setActiveSection('perfil-usuario');
         }
       }
+    } catch (err) {
+      console.error('Error cargando bootstrap:', err);
     } finally {
       setLoadingBootstrap(false);
     }
   };
 
-  const restoreSession = async () => {
-    if (!getAuthToken()) return;
+  const restoreRetryTimerRef = useRef<number | null>(null);
+
+  const restoreSession = async (attempt = 0) => {
+    if (restoreRetryTimerRef.current) {
+      window.clearTimeout(restoreRetryTimerRef.current);
+      restoreRetryTimerRef.current = null;
+    }
     try {
       const me = await apiFetch<{
         user: UserAccount | null;
+        token?: string | null;
         vendor?: VendorProfile | null;
         pendingApplication?: VendorApplication | null;
       }>('/api/auth/me');
       if (me.user) {
+        if (me.token) {
+          setAuthToken(me.token);
+        }
         setCurrentUser(me.user);
         setCurrentVendorProfile(me.vendor || null);
         setPendingApplication(me.pendingApplication || null);
       } else {
         setAuthToken(null);
+        setCurrentUser(null);
+        setCurrentVendorProfile(null);
+        setPendingApplication(null);
       }
-    } catch {
-      // Ignore expired/invalid stored token
+      setIsRestoringSession(false);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setAuthToken(null);
+        setCurrentUser(null);
+        setCurrentVendorProfile(null);
+        setPendingApplication(null);
+        setIsRestoringSession(false);
+        return;
+      }
+      // Transient network / server restart error (never log out while offline/reconnecting)
+      if (attempt < 3) {
+        const delays = [800, 1800, 3200];
+        restoreRetryTimerRef.current = window.setTimeout(() => {
+          void restoreSession(attempt + 1);
+        }, delays[attempt] || 2000);
+      } else {
+        setIsRestoringSession(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchBootstrap();
-    restoreSession();
+    void fetchBootstrap();
+    void restoreSession(0);
+
+    const handleOnlineOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        void restoreSession(0);
+      }
+    };
+    window.addEventListener('online', handleOnlineOrVisible);
+    document.addEventListener('visibilitychange', handleOnlineOrVisible);
 
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
@@ -305,7 +389,7 @@ export default function App() {
           } finally {
             window.history.replaceState({}, '', window.location.pathname);
             await fetchBootstrap();
-            await restoreSession();
+            await restoreSession(0);
           }
         };
         verifyPaymentReturn();
@@ -314,8 +398,22 @@ export default function App() {
 
     return () => {
       audioEngine.stop();
+      if (restoreRetryTimerRef.current) {
+        window.clearTimeout(restoreRetryTimerRef.current);
+      }
+      window.removeEventListener('online', handleOnlineOrVisible);
+      document.removeEventListener('visibilitychange', handleOnlineOrVisible);
     };
   }, []);
+
+  // Periodic silent sliding-session heartbeat every 10 minutes while logged in
+  useEffect(() => {
+    if (!currentUser) return;
+    const heartbeat = window.setInterval(() => {
+      void restoreSession(0);
+    }, 1000 * 60 * 10);
+    return () => window.clearInterval(heartbeat);
+  }, [currentUser?.id]);
 
   useEffect(() => {
     if (currentUser?.country) {
@@ -405,6 +503,7 @@ export default function App() {
       setActiveFeedMediaPostId(null);
     }
     setActiveSection(section);
+    syncSectionToUrl(section);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -533,10 +632,20 @@ export default function App() {
 
   // Audio handlers (coordinated globally with Feed/Reels playback so only 1 media plays at a time)
   const handleTogglePlay = (product: MusicProduct) => {
-    if (playingProduct?.id === product.id && isAudioPlaying) {
-      audioEngine.stop();
-      setIsAudioPlaying(false);
-      return;
+    if (playingProduct?.id === product.id) {
+      if (isAudioPlaying) {
+        audioEngine.pause();
+        setIsAudioPlaying(false);
+        return;
+      }
+      if (audioEngine.getCurrentProductId() === product.id) {
+        setActiveFeedMediaPostId(null);
+        const resumed = audioEngine.resume();
+        if (resumed) {
+          setIsAudioPlaying(true);
+          return;
+        }
+      }
     }
     if (!product.audioDemoUrl) {
       showToast('Este producto aún no tiene vista previa de audio cargada.');
@@ -548,22 +657,23 @@ export default function App() {
     setIsAudioPlaying(true);
     setAudioProgress(0);
     setAudioElapsed(0);
+    setAudioDuration(0);
     const started = audioEngine.playProductPreview(
       product,
       (progress, elapsed, duration) => {
         setAudioProgress(progress);
         setAudioElapsed(elapsed);
-        setAudioDuration(duration);
+        if (duration > 0) setAudioDuration(duration);
       },
       () => {
         setIsAudioPlaying(false);
         setAudioProgress(0);
         setAudioElapsed(0);
       },
-      () => {
+      (msg) => {
         setIsAudioPlaying(false);
         setPlayingProduct(null);
-        showToast('No fue posible reproducir la vista previa de audio.');
+        showToast(msg || 'No fue posible reproducir la vista previa de audio.');
       }
     );
     if (!started) {
@@ -582,16 +692,39 @@ export default function App() {
     audioEngine.stop();
     setIsAudioPlaying(false);
     setPlayingProduct(null);
+    setAudioProgress(0);
+    setAudioElapsed(0);
+    setAudioDuration(0);
+  };
+
+  const handleSeekAudio = (seconds: number) => {
+    audioEngine.seekTo(seconds);
+  };
+
+  const handleSkipAudio = (deltaSeconds: number) => {
+    audioEngine.skipBy(deltaSeconds);
   };
 
   const handleFeedMediaPlayStart = (postId: string) => {
-    handleStopAudio();
+    if (isAudioPlaying) {
+      audioEngine.pause();
+      setIsAudioPlaying(false);
+    }
     setActiveFeedMediaPostId(postId);
   };
 
   const handleVolumeChange = (vol: number) => {
     setAudioVolume(vol);
+    if (vol > 0 && isAudioMuted) {
+      setIsAudioMuted(false);
+    }
     audioEngine.setVolume(vol);
+  };
+
+  const handleToggleMuteAudio = () => {
+    const nextMuted = !isAudioMuted;
+    setIsAudioMuted(nextMuted);
+    audioEngine.setMuted(nextMuted);
   };
 
   // Cart handlers (prevent invalid duplication on digital items, step properly for services)
@@ -740,8 +873,9 @@ export default function App() {
     setCurrentUser(null);
     setCurrentVendorProfile(null);
     setPendingApplication(null);
-    if (activeSection === 'admin') {
+    if (activeSection === 'admin' || activeSection === 'mi-cuenta' || activeSection === 'guardados') {
       setActiveSection('inicio');
+      syncSectionToUrl('inicio');
     }
     showToast('Has cerrado sesión');
   };
@@ -1392,20 +1526,26 @@ export default function App() {
         )}
 
         {/* PUBLICACIONES GUARDADAS PRIVADAS */}
-        {activeSection === 'guardados' && (
-          <SavedPostsView
-            currentUser={currentUser}
-            language={language}
-            onBack={() => handleNavigate('feed')}
-            onCloseToHome={() => handleNavigate('inicio')}
-            onOpenAuth={() => setIsAuthOpen(true)}
-            onSelectAuthor={handleOpenAuthorProfileFromFeed}
-            onStopCatalogAudio={handleStopAudio}
-            activeMediaPostId={activeFeedMediaPostId}
-            onMediaPlayStart={handleFeedMediaPlayStart}
-            onToast={showToast}
-          />
-        )}
+        {activeSection === 'guardados' &&
+          (isRestoringSession && !currentUser ? (
+            <div className="mx-auto max-w-md px-4 py-20 text-center space-y-2">
+              <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[#7C3AED] border-t-transparent" />
+              <p className="text-xs text-[#94A3B8]">Verificando sesión...</p>
+            </div>
+          ) : (
+            <SavedPostsView
+              currentUser={currentUser}
+              language={language}
+              onBack={() => handleNavigate('feed')}
+              onCloseToHome={() => handleNavigate('inicio')}
+              onOpenAuth={() => setIsAuthOpen(true)}
+              onSelectAuthor={handleOpenAuthorProfileFromFeed}
+              onStopCatalogAudio={handleStopAudio}
+              activeMediaPostId={activeFeedMediaPostId}
+              onMediaPlayStart={handleFeedMediaPlayStart}
+              onToast={showToast}
+            />
+          ))}
 
         {/* PUBLIC VENDOR PROFILE */}
         {activeSection === 'perfil-vendedor' && activePublicVendor && (
@@ -1500,36 +1640,50 @@ export default function App() {
         )}
 
         {/* USER ACCOUNT SECTION */}
-        {activeSection === 'mi-cuenta' && (
-          <AccountView
-            currentUser={currentUser}
-            vendorProfile={currentVendorProfile}
-            pendingApplication={pendingApplication}
-            onOpenAuth={() => setIsAuthOpen(true)}
-            onLogout={handleLogout}
-            onNavigate={handleNavigate}
-            onUserUpdated={(user) => setCurrentUser(user)}
-            onOpenSettings={() => setIsSettingsOpen(true)}
-            onOpenReportProblem={() => setIsReportOpen(true)}
-            onSelectProfile={handleOpenProducerProfile}
-            onOpenMessages={handleOpenMessagesInbox}
-            unreadMessagesCount={unreadMessagesCount}
-            onOpenChat={handleOpenChatWithPartner}
-          />
-        )}
+        {activeSection === 'mi-cuenta' &&
+          (isRestoringSession && !currentUser ? (
+            <div className="mx-auto max-w-md px-4 py-20 text-center space-y-2">
+              <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[#7C3AED] border-t-transparent" />
+              <p className="text-xs text-[#94A3B8]">Restaurando tu cuenta...</p>
+            </div>
+          ) : (
+            <AccountView
+              currentUser={currentUser}
+              vendorProfile={currentVendorProfile}
+              pendingApplication={pendingApplication}
+              onOpenAuth={() => setIsAuthOpen(true)}
+              onLogout={handleLogout}
+              onNavigate={handleNavigate}
+              onUserUpdated={(user) => setCurrentUser(user)}
+              onOpenSettings={() => setIsSettingsOpen(true)}
+              onOpenReportProblem={() => setIsReportOpen(true)}
+              onSelectProfile={handleOpenProducerProfile}
+              onOpenMessages={handleOpenMessagesInbox}
+              unreadMessagesCount={unreadMessagesCount}
+              onOpenChat={handleOpenChatWithPartner}
+            />
+          ))}
 
         {/* PRIVATE OWNER / ADMIN PANEL (Strictly guarded by authenticated role) */}
-        {activeSection === 'admin' && (
-          <AdminPanel
-            currentUser={currentUser}
-            activeTab={adminActiveTab}
-            onTabChange={setAdminActiveTab}
-            onUserUpdated={(user) => setCurrentUser(user)}
-            onBackHome={() => handleNavigate('inicio')}
-            onMarketplaceRefresh={handleFullMarketplaceRefresh}
-            onInspectProfile={handleInspectProfileFromAdmin}
-          />
-        )}
+        {activeSection === 'admin' &&
+          (isRestoringSession && !currentUser ? (
+            <div className="mx-auto max-w-md px-4 py-20 text-center space-y-2">
+              <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[#7C3AED] border-t-transparent" />
+              <p className="text-xs text-[#94A3B8]">Verificando acceso autorizado...</p>
+            </div>
+          ) : (
+            <AdminPanel
+              currentUser={currentUser}
+              activeTab={adminActiveTab}
+              onTabChange={setAdminActiveTab}
+              initialSelectedReportId={focusedAdminReportId}
+              onClearInitialSelectedReportId={() => setFocusedAdminReportId(null)}
+              onUserUpdated={(user) => setCurrentUser(user)}
+              onBackHome={() => handleNavigate('inicio')}
+              onMarketplaceRefresh={handleFullMarketplaceRefresh}
+              onInspectProfile={handleInspectProfileFromAdmin}
+            />
+          ))}
 
         {/* CONTACT SECTION */}
         {activeSection === 'contacto' && (
@@ -1638,9 +1792,13 @@ export default function App() {
         elapsedSec={audioElapsed}
         durationSec={audioDuration}
         volume={audioVolume}
+        isMuted={isAudioMuted}
         onTogglePlay={handleToggleCurrentBar}
         onStop={handleStopAudio}
+        onSeek={handleSeekAudio}
+        onSkip={handleSkipAudio}
         onVolumeChange={handleVolumeChange}
+        onToggleMute={handleToggleMuteAudio}
         onAddToCart={handleAddToCart}
       />
 
@@ -1725,6 +1883,14 @@ export default function App() {
         }}
         onOpenUserProfile={(uid, isOwner) => {
           handleOpenProducerProfile(isOwner ? 'ven-owner' : undefined, isOwner, uid);
+        }}
+        onOpenAdminReports={(reportId) => {
+          if (reportId) setFocusedAdminReportId(reportId);
+          setAdminActiveTab('reportes-usuarios');
+          handleNavigate('admin');
+        }}
+        onOpenAccount={() => {
+          handleNavigate('mi-cuenta');
         }}
       />
 

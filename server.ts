@@ -2,10 +2,12 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
+import type { Plugin as VitePlugin } from 'vite';
 import {
   computeUserFollowStats,
   computeVendorFollowStats,
@@ -26,6 +28,7 @@ import {
   generateTotpSecret,
   hashOtpCode,
   hashPassword,
+  parseDeviceSummary,
   recordAuthFailure,
   revokeSessionToken,
   safePathInside,
@@ -33,6 +36,7 @@ import {
   sanitizeHttpUrl,
   sanitizeImageInput,
   sanitizeRecoveryCodeInput,
+  shouldRefreshSessionToken,
   signEmailActionToken,
   signRecoverySessionToken,
   signSessionToken,
@@ -47,7 +51,7 @@ import {
   verifyTotpCode,
   verifyTwoFactorChallengeToken,
 } from './server/security.ts';
-import type { TwoFactorChallengeMethod } from './server/security.ts';
+import type { TokenPayload, TwoFactorChallengeMethod } from './server/security.ts';
 import {
   dispatchPlatformEmail,
   getAppBaseUrl,
@@ -89,10 +93,55 @@ import {
   verifyStripeWebhookEvent,
   verifyWompiWebhookSignature,
 } from './server/payments.ts';
+import {
+  getMaskedIntegrations,
+  encryptSecret,
+  testEmailConnection,
+  testSmsConnection,
+  testWompiConnection,
+  testStripeConnection,
+  testPayPalConnection,
+  listDatabaseBackups,
+  createDatabaseBackup,
+  appendIntegrationLog,
+  getEffectiveSmtpConfig,
+  getEffectiveSmsConfig,
+  getEffectiveWompiConfig,
+  getEffectiveStripeConfig,
+  getEffectivePayPalConfig,
+} from './server/integrations.ts';
+import {
+  restoreDatabaseBackupSafely,
+  runDataProtectionAudit,
+  verifyBackupFile,
+} from './server/dataProtection.ts';
+import {
+  abortResumableUploadForUser,
+  checkAvailableDiskSpace,
+  detectVerifiedMedia,
+  FEED_EXT_TO_MIME,
+  finalizeResumableUpload,
+  getResumableUploadStatusForUser,
+  initResumableUploadSession,
+  streamChunkToSession,
+  type UploadMediaKind,
+} from './server/mediaUpload.ts';
+import {
+  attachPostToOptimizationJob,
+  enqueueVideoOptimization,
+  getVideoOptimizationJob,
+  MAX_FEED_VIDEO_DURATION_SEC,
+  MAX_FEED_VIDEO_PROBE_GRACE_SEC,
+  optimizeUploadedImage,
+  probeMediaFile,
+  recoverStalledProcessingPosts,
+  repairExistingReadyVideos,
+} from './server/mediaProcessor.ts';
 import type {
   AccountRecoveryRequest,
   CurrencyCode,
   FeedComment,
+  IntegrationServiceId,
   FeedMediaType,
   FeedPost,
   FeedPostView,
@@ -115,8 +164,14 @@ import type {
   SupportReport,
   TwoFactorMethod,
   UserAccount,
+  UserFeatureRestriction,
   UserNotification,
+  UserReport,
+  UserReportReason,
+  UserReportStatus,
   UserRole,
+  UserSanctionAction,
+  UserSanctionType,
   VendorApplication,
   VendorPlanPurchase,
   VendorProfile,
@@ -127,6 +182,9 @@ import type {
 interface AuthenticatedRequest extends Request {
   authUser?: StoredUser;
   authToken?: string;
+  authMethod?: 'bearer' | 'cookie';
+  authSessionId?: string;
+  authTokenPayload?: TokenPayload;
   rawBody?: Buffer;
 }
 
@@ -221,6 +279,18 @@ function sanitizeUserResponse(
     user.manualBadgeTier !== undefined
       ? user.manualBadgeTier
       : (linkedVendor?.manualBadgeTier ?? null);
+  const feedPostsCount = (db.feedPosts || []).filter(
+    (p) => p.authorUserId === user.id && !p.isHidden
+  ).length;
+  const productsCount = linkedVendor
+    ? db.products.filter((p) => p.producerId === linkedVendor.id).length
+    : 0;
+  const userReports = (db.userReports || []).filter(
+    (r) => r.reportedUserId === user.id
+  );
+  const pendingReportsCount = userReports.filter(
+    (r) => r.status === 'pendiente_revision' || r.status === 'en_investigacion'
+  ).length;
 
   return {
     id: user.id,
@@ -228,6 +298,10 @@ function sanitizeUserResponse(
     artistAlias: user.artistAlias,
     email: user.email,
     role: user.role,
+    accountProfileType:
+      user.accountProfileType || (feedPostsCount > 0 && !linkedVendor ? 'artista' : 'comprador'),
+    bio: user.bio || linkedVendor?.bio || undefined,
+    coverUrl: user.coverUrl || linkedVendor?.coverUrl || undefined,
     country: user.country,
     city: user.city,
     contactPhone: user.contactPhone,
@@ -235,7 +309,7 @@ function sanitizeUserResponse(
     phoneNumber: user.phoneNumber,
     phoneE164: user.phoneE164,
     phoneVerified: Boolean(user.phoneVerified && user.phoneE164),
-    avatarUrl: user.avatarUrl,
+    avatarUrl: user.avatarUrl || linkedVendor?.avatarUrl,
     preferredLanguage: user.preferredLanguage,
     preferredCurrency: user.preferredCurrency,
     emailVerified: Boolean(user.emailVerified),
@@ -245,6 +319,22 @@ function sanitizeUserResponse(
     hasPassword: Boolean(user.passwordHash),
     lastLoginAt: user.lastLoginAt,
     status: user.status,
+    suspendedUntil: user.suspendedUntil || null,
+    suspensionReason: user.suspensionReason || null,
+    restrictedFeatures: Array.isArray(user.restrictedFeatures)
+      ? user.restrictedFeatures
+      : [],
+    warningsCount: Number(user.warningsCount || 0),
+    lastWarningMessage: user.lastWarningMessage || null,
+    identityVerificationStatus:
+      linkedVendor?.identityVerificationStatus ||
+      user.identityVerificationStatus ||
+      (user.role === 'OWNER' ? 'verificado' : 'no_verificado'),
+    vendorId: linkedVendor?.status === 'aprobado' ? linkedVendor.id : undefined,
+    feedPostsCount,
+    productsCount,
+    reportsReceivedCount: userReports.length,
+    pendingReportsCount,
     joinedAt: user.joinedAt,
     planTier: privs.effectivePlanTier,
     paidPlanTier: privs.paidPlanTier,
@@ -300,19 +390,337 @@ function isOwnerClaimRequired(): boolean {
   return !db.ownerPasswordHash && !ownerUser?.passwordHash;
 }
 
+const SESSION_COOKIE_NAME = 'soundlab_session';
+const SESSION_COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days
+const DEVICE_COOKIE_NAME = 'soundlab_dev';
+const DEVICE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60; // 1 year
+
+function getRequestedTabId(req: Request): string | null {
+  const raw = String(req.headers['x-soundlab-tab'] || '').trim();
+  if (/^[a-z0-9_-]{8,24}$/i.test(raw)) {
+    return raw;
+  }
+  return null;
+}
+
+function getSessionCookieName(req: Request): string {
+  const tabId = getRequestedTabId(req);
+  return tabId ? `soundlab_ses_${tabId}` : SESSION_COOKIE_NAME;
+}
+
+function resolveTimedSuspensionIfExpired(
+  user: StoredUser,
+  db: ServerDatabase
+): boolean {
+  if (
+    user.status === 'suspendido' &&
+    user.suspendedUntil &&
+    Number.isFinite(Date.parse(user.suspendedUntil)) &&
+    Date.parse(user.suspendedUntil) <= Date.now()
+  ) {
+    user.status = 'activo';
+    user.suspendedUntil = null;
+    user.suspensionReason = null;
+    const vendor = db.vendors.find((v) => v.userId === user.id);
+    if (vendor && vendor.status === 'suspendido') {
+      vendor.status = 'aprobado';
+    }
+    appendAuditLog(db, {
+      actorId: 'system',
+      actorRole: 'system',
+      action: 'reactivacion_automatica_suspension',
+      targetType: 'user',
+      targetId: user.id,
+      summary: `Suspensión temporal expirada y cuenta reactivada automáticamente (${user.artistAlias || user.email}).`,
+    });
+    saveDb(db);
+    return true;
+  }
+  return false;
+}
+
+function getFeatureRestrictionMessage(feature: UserFeatureRestriction): string {
+  switch (feature) {
+    case 'publicar_feed':
+      return 'Tu cuenta tiene restringida temporalmente la publicación y comentarios en el Feed / Reels.';
+    case 'vender_productos':
+      return 'Tu cuenta tiene restringida temporalmente la publicación o edición de productos en venta.';
+    case 'enviar_mensajes':
+      return 'Tu cuenta tiene restringido temporalmente el envío de mensajes privados.';
+    case 'retirar_fondos':
+      return 'Tu cuenta tiene restringida temporalmente la solicitud de retiros de fondos.';
+    default:
+      return 'Tu cuenta tiene una restricción administrativa sobre esta acción.';
+  }
+}
+
+function isFeatureRestricted(user: StoredUser | undefined, feature: UserFeatureRestriction): boolean {
+  if (!user || user.role === 'OWNER') return false;
+  return Array.isArray(user.restrictedFeatures) && user.restrictedFeatures.includes(feature);
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const pair of cookieHeader.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    const val = pair.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
+
+function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (proto === 'https') return true;
+  const forwardedSsl = String(req.headers['x-forwarded-ssl'] || '').trim().toLowerCase();
+  const scheme = String(req.headers['x-url-scheme'] || '').trim().toLowerCase();
+  if (forwardedSsl === 'on' || scheme === 'https') return true;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
+  const referer = String(req.headers.referer || '').trim().toLowerCase();
+  if (origin.startsWith('https://') || referer.startsWith('https://')) return true;
+  return false;
+}
+
+function getClientIp(req: Request): string {
+  const xff = String(req.headers['x-forwarded-for'] || '')
+    .split(',')[0]
+    .trim();
+  return xff || req.ip || 'desconocido';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string) {
+  const cookieName = getSessionCookieName(req);
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${cookieName}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${SESSION_COOKIE_MAX_AGE}`,
+    'HttpOnly',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const cookieName = getSessionCookieName(req);
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${cookieName}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function getOrEnsureDeviceId(req: Request, res: Response): string {
+  const cookies = parseCookies(req.headers.cookie);
+  const existing = (cookies[DEVICE_COOKIE_NAME] || '').trim();
+  if (/^[a-f0-9]{16,64}$/i.test(existing)) {
+    return existing;
+  }
+  const fresh = crypto.randomBytes(16).toString('hex');
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${DEVICE_COOKIE_NAME}=${encodeURIComponent(fresh)}`,
+    'Path=/',
+    `Max-Age=${DEVICE_COOKIE_MAX_AGE}`,
+    'HttpOnly',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+  return fresh;
+}
+
+function notifyNewDeviceLoginIfNeeded(
+  db: ServerDatabase,
+  user: StoredUser,
+  deviceName: string,
+  ip: string
+) {
+  const smtp = getSmtpStatus();
+  if (!smtp.configured) return;
+  void dispatchPlatformEmail({
+    db,
+    recipient: user.email,
+    eventType: 'nuevo_dispositivo',
+    category: 'seguridad',
+    subject: 'Nuevo dispositivo detectado en tu cuenta · Sound Lab Beats',
+    title: 'Inicio de sesión desde un nuevo dispositivo',
+    greeting: `Hola ${user.artistAlias},`,
+    paragraphs: [
+      `Detectamos un nuevo inicio de sesión en tu cuenta de Sound Lab Beats desde ${deviceName}.`,
+      'Si fuiste tú, no necesitas hacer nada. Si no reconoces este acceso, entra a Mi Cuenta → Seguridad y cierra las sesiones activas inmediatamente.',
+    ],
+    highlightBox: [
+      { label: 'Dispositivo', value: deviceName },
+      { label: 'Dirección IP aproximada', value: ip },
+      { label: 'Fecha (UTC)', value: new Date().toISOString().replace('T', ' ').slice(0, 19) },
+    ],
+    userForPreferences: user,
+  }).catch(() => {});
+}
+
+function createAndAttachUserSession(
+  req: Request,
+  res: Response,
+  db: ServerDatabase,
+  user: StoredUser,
+  options: { markTrusted?: boolean; resetAllSessions?: boolean } = {}
+): { token: string; sessionId: string; isNewDevice: boolean; deviceName: string } {
+  const deviceId = getOrEnsureDeviceId(req, res);
+  const userAgent = String(req.headers['user-agent'] || '').slice(0, 220);
+  const deviceName = parseDeviceSummary(userAgent);
+  const ip = getClientIp(req);
+  const nowIso = new Date().toISOString();
+
+  if (!Array.isArray(user.trustedDevices)) user.trustedDevices = [];
+  if (!Array.isArray(user.sessions)) user.sessions = [];
+
+  const existingTrust = user.trustedDevices.find((d) => d.fingerprint === deviceId);
+  const isNewDevice = !existingTrust;
+
+  if (options.resetAllSessions) {
+    user.sessions = [];
+  }
+
+  const sessionId = `ses-${crypto.randomBytes(8).toString('hex')}`;
+  user.sessions.unshift({
+    id: sessionId,
+    deviceName,
+    userAgent,
+    ip,
+    trusted: Boolean(existingTrust || options.markTrusted),
+    createdAt: nowIso,
+    lastActiveAt: nowIso,
+  });
+  user.sessions = user.sessions.slice(0, 15);
+
+  if (options.markTrusted) {
+    if (existingTrust) {
+      existingTrust.deviceName = deviceName;
+      existingTrust.lastUsedAt = nowIso;
+    } else {
+      user.trustedDevices.unshift({
+        fingerprint: deviceId,
+        deviceName,
+        trustedAt: nowIso,
+        lastUsedAt: nowIso,
+      });
+      user.trustedDevices = user.trustedDevices.slice(0, 15);
+    }
+  }
+
+  saveDb(db);
+  const token = signSessionToken(user.id, user.role, user.tokenVersion ?? 1, sessionId);
+  setSessionCookie(req, res, token);
+  return { token, sessionId, isNewDevice, deviceName };
+}
+
+function csrfCookieGuard(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (
+    req.authMethod === 'cookie' &&
+    req.path.startsWith('/api/') &&
+    !req.path.startsWith('/api/webhooks/') &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())
+  ) {
+    const xrw = String(req.headers['x-requested-with'] || '');
+    const originHeader = String(req.headers.origin || '');
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+
+    let sameOrigin = false;
+    if (originHeader && expectedHost) {
+      try {
+        const originUrl = new URL(originHeader);
+        sameOrigin = originUrl.host.toLowerCase() === expectedHost;
+      } catch {
+        sameOrigin = false;
+      }
+    }
+
+    if (xrw !== 'XMLHttpRequest' && !sameOrigin) {
+      res.status(403).json({
+        error: 'Solicitud bloqueada por validación de seguridad CSRF.',
+      });
+      return;
+    }
+  }
+  next();
+}
+
 function attachUser(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
   const header = req.headers.authorization;
+  let candidateToken = '';
+  let source: 'bearer' | 'cookie' | undefined;
+
   if (header && header.startsWith('Bearer ')) {
-    const token = header.slice('Bearer '.length).trim();
-    const payload = verifySessionToken(token);
+    const bearer = header.slice('Bearer '.length).trim();
+    if (bearer) {
+      candidateToken = bearer;
+      source = 'bearer';
+    }
+  }
+
+  if (!candidateToken) {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieName = getSessionCookieName(req);
+    const cookieToken = (cookies[cookieName] || '').trim();
+    if (cookieToken) {
+      candidateToken = cookieToken;
+      source = 'cookie';
+    }
+  }
+
+  if (candidateToken) {
+    const payload = verifySessionToken(candidateToken);
     if (payload) {
       const db = getDb();
       const user = db.users.find((u) => u.id === payload.userId);
+      if (user) {
+        resolveTimedSuspensionIfExpired(user, db);
+      }
       const payloadTv = payload.tv ?? 1;
       const userTv = user?.tokenVersion ?? 1;
       if (user && user.status === 'activo' && payloadTv === userTv) {
+        if (payload.sid && Array.isArray(user.sessions)) {
+          const activeSession = user.sessions.find((s) => s.id === payload.sid);
+          if (!activeSession) {
+            return next();
+          }
+          const lastMs = Date.parse(activeSession.lastActiveAt || '');
+          if (!Number.isFinite(lastMs) || Date.now() - lastMs > 5 * 60 * 1000) {
+            activeSession.lastActiveAt = new Date().toISOString();
+            saveDb(db);
+          }
+        }
         req.authUser = user;
-        req.authToken = token;
+        req.authToken = candidateToken;
+        req.authMethod = source;
+        req.authSessionId = payload.sid;
+        req.authTokenPayload = payload;
       }
     }
   }
@@ -452,9 +860,16 @@ function computeVendorWallet(vendorId: string, db = getDb()) {
 
 async function startServer() {
   ensureStorageDirs();
-  getDb();
+  const initialDb = getDb();
+  const startupAudit = runDataProtectionAudit(initialDb);
+  recoverStalledProcessingPosts();
+  void repairExistingReadyVideos();
+  console.log(
+    `[DataProtection] Estado inicial: ${startupAudit.ok ? 'OK' : 'ADVERTENCIA'} · Usuarios=${startupAudit.stats.totalUsers} (OWNER=${startupAudit.stats.ownerCount}) · Productos=${startupAudit.stats.productsCount} · Feed=${startupAudit.stats.feedPostsCount} · Backups=${startupAudit.stats.backupsCount}`
+  );
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(
     express.json({
       limit: '18mb',
@@ -464,6 +879,7 @@ async function startServer() {
     })
   );
   app.use(attachUser);
+  app.use(csrfCookieGuard);
 
   // 1. Public Marketplace Bootstrap
   app.get('/api/bootstrap', (req: AuthenticatedRequest, res: Response) => {
@@ -486,10 +902,35 @@ async function startServer() {
           sellerPlans: db.sellerPlans,
           globalCommissionRate: db.settings.globalCommissionRate,
         });
+        const commentsArr = Array.isArray(p.comments) ? p.comments : [];
+        const enrichedComments: ProductComment[] = commentsArr.map((c) => {
+          const cMeta = resolveUserSocialMeta(c.authorUserId, db);
+          return {
+            ...c,
+            authorName: cMeta.name,
+            authorAlias: cMeta.alias,
+            authorAvatar: cMeta.avatar,
+            authorRole: cMeta.role,
+            authorPlanTier: cMeta.planTier,
+            authorManualBadgeTier: cMeta.manualBadgeTier,
+            isOwnerAccount: cMeta.isOwnerAccount,
+          };
+        });
+        const likesArr = Array.isArray(p.likes) ? p.likes : [];
+        const savedArr = Array.isArray(p.savedBy) ? p.savedBy : [];
+        const sharesArr = Array.isArray(p.shares) ? p.shares : [];
         return {
           ...p,
           producerPlanTier: privs.effectivePlanTier,
           producerManualBadgeTier: manualBadgeTier,
+          likesCount: likesArr.length,
+          likedByMe: req.authUser?.id ? likesArr.includes(req.authUser.id) : false,
+          savedByMe: req.authUser?.id ? savedArr.includes(req.authUser.id) : false,
+          sharesCount: Math.max(p.sharesCount || 0, sharesArr.length),
+          viewsCount: p.viewsCount || 0,
+          playsCount: p.playsCount || 0,
+          commentsCount: enrichedComments.length,
+          comments: enrichedComments,
         };
       });
     const publicVendors = db.vendors.filter((v) => v.status === 'aprobado');
@@ -504,6 +945,8 @@ async function startServer() {
         const stats = computeVendorFollowStats(v.id, db, req.authUser?.id);
         const vendorUser = db.users.find((u) => u.id === v.userId);
         const enrichedVendor = sanitizeVendorResponse(v, db, vendorUser) || v;
+        const vendorVisits = (db.profileVisits || []).filter((pv) => pv.targetUserId === v.userId).length;
+        const vendorLikes = computeTotalLikesReceived(v.userId, db);
         return {
           ...enrichedVendor,
           publicContactEmail: v.showPublicContact ? v.publicContactEmail : '',
@@ -513,18 +956,24 @@ async function startServer() {
           followers: stats.followers,
           following: stats.following,
           isFollowing: stats.isFollowing,
+          profileViewsEnabled: vendorUser?.profileViewsEnabled !== false,
+          profileViewsCount: vendorVisits,
+          totalLikesReceived: vendorLikes,
         };
       }),
       ownerProfile: {
         ...db.ownerProfile,
         followStats: ownerFollowStats,
+        profileViewsEnabled: (db.users.find((u) => u.id === ownerUser.id)?.profileViewsEnabled) !== false,
+        profileViewsCount: (db.profileVisits || []).filter((pv) => pv.targetUserId === ownerUser.id).length,
+        totalLikesReceived: computeTotalLikesReceived(ownerUser.id, db),
       },
       ownerFollowStats,
       settings: db.settings,
       publicCompanyContacts: getPublicCompanyContacts(db),
       sellerPlans: db.sellerPlans.filter((p) => p.active),
-      paymentProviders: getPaymentProvidersStatus(),
-      paymentMode: getPaymentMode(),
+      paymentProviders: getPaymentProvidersStatus(db),
+      paymentMode: getPaymentMode(db),
       ownerClaimRequired: isOwnerClaimRequired(),
     });
   });
@@ -674,25 +1123,54 @@ async function startServer() {
     const privs = getUserCommercialPrivileges(targetUser, db, linkedVendor);
 
     const isReviewer = req.authUser?.role === 'OWNER' || req.authUser?.role === 'admin';
+    const targetReports = (db.userReports || []).filter(
+      (r) => r.reportedUserId === targetUser.id
+    );
+    const targetSanctions = (db.userSanctions || []).filter(
+      (s) => s.targetUserId === targetUser.id
+    );
     res.json({
       profile: {
         id: targetUser.id,
         name: targetUser.name,
         artistAlias: targetUser.artistAlias || targetUser.name,
         avatarUrl: linkedVendor?.avatarUrl || targetUser.avatarUrl,
+        coverUrl: linkedVendor?.coverUrl || targetUser.coverUrl,
         role: targetUser.role,
+        accountProfileType: targetUser.accountProfileType || 'comprador',
         country: linkedVendor?.country || targetUser.country || 'Colombia',
         city: linkedVendor?.city || targetUser.city || 'Medellín',
         joinedAt: targetUser.joinedAt,
         isOwnerAccount: isOwner,
         vendorId: linkedVendor?.status === 'aprobado' ? linkedVendor.id : undefined,
-        bio: linkedVendor?.bio || '',
+        bio: linkedVendor?.bio || targetUser.bio || '',
         specialty: linkedVendor?.specialty || '',
+        emailVerified: Boolean(targetUser.emailVerified),
+        phoneVerified: Boolean(targetUser.phoneVerified && targetUser.phoneE164),
+        identityVerificationStatus:
+          linkedVendor?.identityVerificationStatus ||
+          targetUser.identityVerificationStatus ||
+          (targetUser.role === 'OWNER' ? 'verificado' : 'no_verificado'),
+        email: req.authUser?.role === 'OWNER' ? targetUser.email : undefined,
         userStatus: isReviewer ? targetUser.status : undefined,
+        suspendedUntil: isReviewer ? targetUser.suspendedUntil || null : undefined,
+        suspensionReason: isReviewer ? targetUser.suspensionReason || null : undefined,
+        restrictedFeatures: isReviewer ? targetUser.restrictedFeatures || [] : undefined,
+        warningsCount: isReviewer ? Number(targetUser.warningsCount || 0) : undefined,
+        reportsReceivedCount: isReviewer ? targetReports.length : undefined,
+        pendingReportsCount: isReviewer
+          ? targetReports.filter(
+              (r) => r.status === 'pendiente_revision' || r.status === 'en_investigacion'
+            ).length
+          : undefined,
+        sanctions: isReviewer ? targetSanctions : undefined,
         planTier: privs.effectivePlanTier,
         manualBadgeTier,
         commercialPrivileges: privs,
         followStats,
+        profileViewsEnabled: targetUser.profileViewsEnabled !== false,
+        profileViewsCount: (db.profileVisits || []).filter((pv) => pv.targetUserId === targetUser.id).length,
+        totalLikesReceived: computeTotalLikesReceived(targetUser.id, db),
       },
     });
   });
@@ -809,6 +1287,10 @@ async function startServer() {
 
   app.post('/api/messages', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = getDb();
+    if (isFeatureRestricted(req.authUser, 'enviar_mensajes')) {
+      res.status(403).json({ error: getFeatureRestrictionMessage('enviar_mensajes') });
+      return;
+    }
     const senderId = req.authUser!.id;
     const body = (req.body || {}) as Record<string, unknown>;
     const recipientId = typeof body.recipientId === 'string' ? body.recipientId.trim() : '';
@@ -846,65 +1328,6 @@ async function startServer() {
   });
 
   // --- FEED / REELS (100% FREE FOR ALL AUTHENTICATED USERS) & NOTIFICATIONS ---
-  const FEED_EXT_TO_MIME: Record<string, string> = {
-    mp4: 'video/mp4',
-    webm: 'video/webm',
-    mov: 'video/quicktime',
-    mp3: 'audio/mpeg',
-    wav: 'audio/wav',
-    ogg: 'audio/ogg',
-    m4a: 'audio/mp4',
-    aac: 'audio/aac',
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    webp: 'image/webp',
-  };
-
-  function detectVerifiedMedia(
-    buf: Buffer,
-    kind: 'video' | 'audio' | 'cover',
-    declaredMime: string,
-    rawExt: string
-  ): { ext: string; mime: string } | null {
-    if (!buf || buf.length < 12) return null;
-    const hex4 = buf.subarray(0, 4).toString('hex');
-    const str4 = buf.subarray(0, 4).toString('ascii');
-    const str4at4 = buf.subarray(4, 8).toString('ascii');
-    const str4at8 = buf.subarray(8, 12).toString('ascii');
-
-    if (kind === 'cover') {
-      if (hex4 === '89504e47') return { ext: 'png', mime: 'image/png' };
-      if (hex4.startsWith('ffd8ff')) return { ext: 'jpg', mime: 'image/jpeg' };
-      if (str4 === 'RIFF' && str4at8 === 'WEBP') return { ext: 'webp', mime: 'image/webp' };
-      return null;
-    }
-
-    if (kind === 'video') {
-      if (str4at4 === 'ftyp') {
-        const isMov = rawExt === 'mov' || declaredMime.includes('quicktime');
-        return isMov
-          ? { ext: 'mov', mime: 'video/quicktime' }
-          : { ext: 'mp4', mime: 'video/mp4' };
-      }
-      if (hex4 === '1a45dfa3') return { ext: 'webm', mime: 'video/webm' };
-      return null;
-    }
-
-    // Audio formats
-    const first3 = buf.subarray(0, 3).toString('ascii');
-    const b0 = buf[0];
-    const b1 = buf[1];
-    if (first3 === 'ID3' || (b0 === 0xff && (b1 & 0xe0) === 0xe0 && rawExt !== 'aac')) {
-      return { ext: 'mp3', mime: 'audio/mpeg' };
-    }
-    if (str4 === 'RIFF' && str4at8 === 'WAVE') return { ext: 'wav', mime: 'audio/wav' };
-    if (str4 === 'OggS') return { ext: 'ogg', mime: 'audio/ogg' };
-    if (str4at4 === 'ftyp') return { ext: 'm4a', mime: 'audio/mp4' };
-    if (b0 === 0xff && (b1 === 0xf1 || b1 === 0xf9)) return { ext: 'aac', mime: 'audio/aac' };
-    if (hex4 === '1a45dfa3') return { ext: 'webm', mime: 'audio/webm' };
-    return null;
-  }
 
   function resolveUserSocialMeta(userId: string, db = getDb()) {
     const user = db.users.find((u) => u.id === userId);
@@ -935,6 +1358,24 @@ async function startServer() {
     };
   }
 
+  function computeTotalLikesReceived(userId: string, db = getDb()): number {
+    let count = 0;
+    for (const post of db.feedPosts || []) {
+      if (post.authorUserId === userId && Array.isArray(post.likes)) {
+        count += post.likes.length;
+      }
+    }
+    const vendor = db.vendors.find((v) => v.userId === userId);
+    if (vendor) {
+      for (const prod of db.products || []) {
+        if (prod.producerId === vendor.id && Array.isArray(prod.likes)) {
+          count += prod.likes.length;
+        }
+      }
+    }
+    return count;
+  }
+
   function buildFeedPostView(post: FeedPost, db = getDb(), authUserId?: string): FeedPostView {
     const authorMeta = resolveUserSocialMeta(post.authorUserId, db);
     const likesArr = Array.isArray(post.likes) ? post.likes : [];
@@ -955,6 +1396,26 @@ async function startServer() {
       };
     });
 
+    const liveJob =
+      post.mediaType === 'video'
+        ? getVideoOptimizationJob({ postId: post.id, mediaUrl: post.mediaUrl })
+        : null;
+    const effectiveMediaUrl =
+      liveJob?.status === 'ready' && liveJob.finalMediaUrl
+        ? liveJob.finalMediaUrl
+        : post.mediaUrl;
+    const effectiveCoverUrl = post.coverUrl || liveJob?.posterUrl;
+    const effectiveProcessingStatus = liveJob?.status || post.processingStatus || 'ready';
+    const effectiveProcessingProgress =
+      typeof liveJob?.progress === 'number'
+        ? liveJob.progress
+        : typeof post.processingProgress === 'number'
+        ? post.processingProgress
+        : effectiveProcessingStatus === 'ready'
+        ? 100
+        : 0;
+    const effectiveProcessingStage = liveJob?.stage || post.processingStage;
+
     return {
       id: post.id,
       authorUserId: post.authorUserId,
@@ -967,12 +1428,19 @@ async function startServer() {
       isOwnerAccount: authorMeta.isOwnerAccount,
       authorVendorId: authorMeta.vendorId,
       mediaType: post.mediaType,
-      mediaUrl: post.mediaUrl,
-      coverUrl: post.coverUrl,
+      mediaUrl: effectiveMediaUrl,
+      coverUrl: effectiveCoverUrl,
       title: post.title,
       categoryTag: post.categoryTag,
       description: post.description,
-      durationSec: post.durationSec,
+      durationSec: post.durationSec ?? (liveJob?.durationSec ? Math.round(liveJob.durationSec) : undefined),
+      processingStatus: effectiveProcessingStatus,
+      processingProgress: effectiveProcessingProgress,
+      processingStage: effectiveProcessingStage,
+      videoWidth: post.videoWidth ?? liveJob?.width,
+      videoHeight: post.videoHeight ?? liveJob?.height,
+      originalSizeBytes: post.originalSizeBytes ?? liveJob?.originalSizeBytes,
+      optimizedSizeBytes: post.optimizedSizeBytes ?? liveJob?.optimizedSizeBytes,
       createdAt: post.createdAt,
       updatedAt: post.updatedAt,
       isHidden: post.isHidden,
@@ -980,6 +1448,8 @@ async function startServer() {
       commentsCount: enrichedComments.length,
       likedByMe: authUserId ? likesArr.includes(authUserId) : false,
       savedByMe: authUserId ? savedArr.includes(authUserId) : false,
+      viewsCount: Math.max(post.viewsCount || 0, Array.isArray(post.viewedBy) ? post.viewedBy.length : 0),
+      sharesCount: Math.max(post.sharesCount || 0, Array.isArray(post.shares) ? post.shares.length : 0),
       comments: enrichedComments,
     };
   }
@@ -993,6 +1463,10 @@ async function startServer() {
       postId?: string;
       postTitle?: string;
       commentExcerpt?: string;
+      title?: string;
+      message?: string;
+      reportId?: string;
+      targetSection?: UserNotification['targetSection'];
     }
   ) {
     if (!params.targetUserId || params.targetUserId === params.actorUser.id) return;
@@ -1012,6 +1486,51 @@ async function startServer() {
       postId: params.postId,
       postTitle: params.postTitle,
       commentExcerpt: params.commentExcerpt,
+      title: params.title,
+      message: params.message,
+      reportId: params.reportId,
+      targetSection: params.targetSection,
+      read: false,
+      createdAt: new Date().toISOString(),
+    });
+    if (db.notifications.length > 2000) {
+      db.notifications = db.notifications.slice(0, 2000);
+    }
+  }
+
+  function pushSystemNotification(
+    db: ReturnType<typeof getDb>,
+    params: {
+      targetUserId: string;
+      type: UserNotification['type'];
+      actorUserId?: string;
+      actorAlias?: string;
+      title: string;
+      message: string;
+      reportId?: string;
+      targetSection?: UserNotification['targetSection'];
+    }
+  ) {
+    if (!params.targetUserId) return;
+    if (!Array.isArray(db.notifications)) db.notifications = [];
+    const fallbackOwner = db.users.find((u) => u.role === 'OWNER');
+    const actorId = params.actorUserId || fallbackOwner?.id || 'usr-owner';
+    const actorMeta = resolveUserSocialMeta(actorId, db);
+    db.notifications.unshift({
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId: params.targetUserId,
+      type: params.type,
+      actorUserId: actorId,
+      actorAlias: params.actorAlias || 'Administración · Sound Lab Beats',
+      actorAvatar: actorMeta.avatar,
+      actorRole: 'OWNER',
+      actorPlanTier: actorMeta.planTier,
+      actorManualBadgeTier: actorMeta.manualBadgeTier,
+      isActorOwner: true,
+      title: params.title,
+      message: params.message,
+      reportId: params.reportId,
+      targetSection: params.targetSection,
       read: false,
       createdAt: new Date().toISOString(),
     });
@@ -1027,10 +1546,19 @@ async function startServer() {
 
   function tryDeleteStoredFeedMediaIfUnused(mediaUrl: string | undefined, db: ReturnType<typeof getDb>) {
     if (!isValidFeedMediaPath(mediaUrl)) return;
-    const stillUsed = db.feedPosts.some(
+    const stillUsedInFeed = (db.feedPosts || []).some(
       (p) => p.mediaUrl === mediaUrl || p.coverUrl === mediaUrl
     );
-    if (stillUsed) return;
+    const stillUsedInProfiles =
+      db.ownerProfile?.avatarUrl === mediaUrl ||
+      db.ownerProfile?.coverUrl === mediaUrl ||
+      (db.users || []).some((u) => u.avatarUrl === mediaUrl || u.coverUrl === mediaUrl) ||
+      (db.vendors || []).some((v) => v.avatarUrl === mediaUrl || v.coverUrl === mediaUrl) ||
+      (db.products || []).some((p) => p.coverUrl === mediaUrl || p.audioDemoUrl === mediaUrl) ||
+      (db.userReports || []).some((r) =>
+        (r.evidenceAttachments || []).some((a) => a.dataUrl === mediaUrl)
+      );
+    if (stillUsedInFeed || stillUsedInProfiles) return;
     const fileName = mediaUrl.slice('/api/feed/media/'.length);
     const resolved = safePathInside(FEED_MEDIA_DIR, fileName);
     if (resolved && fs.existsSync(resolved)) {
@@ -1040,87 +1568,382 @@ async function startServer() {
         // Ignore cleanup failure
       }
     }
+    if (fileName.endsWith('_opt.webp')) {
+      const origPrefix = fileName.slice(0, -'_opt.webp'.length);
+      try {
+        const siblings = fs.readdirSync(FEED_MEDIA_DIR);
+        for (const sib of siblings) {
+          if (sib !== fileName && sib.startsWith(`${origPrefix}.`)) {
+            const sibUrl = `/api/feed/media/${sib}`;
+            const sibUsed =
+              (db.feedPosts || []).some((p) => p.mediaUrl === sibUrl || p.coverUrl === sibUrl) ||
+              db.ownerProfile?.avatarUrl === sibUrl ||
+              db.ownerProfile?.coverUrl === sibUrl ||
+              (db.users || []).some((u) => u.avatarUrl === sibUrl || u.coverUrl === sibUrl) ||
+              (db.vendors || []).some((v) => v.avatarUrl === sibUrl || v.coverUrl === sibUrl) ||
+              (db.products || []).some((p) => p.coverUrl === sibUrl || p.audioDemoUrl === sibUrl);
+            if (!sibUsed) {
+              const sibPath = safePathInside(FEED_MEDIA_DIR, sib);
+              if (sibPath && fs.existsSync(sibPath)) fs.unlinkSync(sibPath);
+            }
+          }
+        }
+      } catch {
+        // ignore companion cleanup failure
+      }
+    }
   }
 
-  // Upload media file for Feed / Reels (100% free for any authenticated account)
+  // Resumable Chunked Upload Endpoints (no artificial weight limits; avoids proxy single-request body caps)
   app.post(
-    '/api/feed/media/upload',
+    '/api/feed/media/upload/init',
     requireAuth,
-    express.raw({
-      limit: '65mb',
-      type: ['video/*', 'audio/*', 'image/*', 'application/octet-stream'],
-    }),
     (req: AuthenticatedRequest, res: Response) => {
-      const kindRaw = String(req.query.kind || '').toLowerCase();
-      const kind =
-        kindRaw === 'video' || kindRaw === 'audio' || kindRaw === 'cover'
+      const body = (req.body || {}) as Record<string, unknown>;
+      const kindRaw = String(body.kind || '').toLowerCase();
+      const kind: UploadMediaKind | null =
+        kindRaw === 'video' || kindRaw === 'audio' || kindRaw === 'cover' || kindRaw === 'image'
           ? kindRaw
           : null;
       if (!kind) {
-        res.status(400).json({ error: 'Tipo de archivo no válido (video, audio o cover).' });
+        res.status(400).json({ error: 'Tipo de archivo no válido (video, audio, cover o image).' });
         return;
       }
 
-      const buf = req.body as Buffer;
-      if (!Buffer.isBuffer(buf) || buf.length === 0) {
-        res.status(400).json({ error: 'No se recibió contenido de archivo.' });
-        return;
-      }
-
-      const maxBytes =
-        kind === 'video'
-          ? 60 * 1024 * 1024
-          : kind === 'audio'
-          ? 25 * 1024 * 1024
-          : 8 * 1024 * 1024;
-      if (buf.length > maxBytes) {
-        const mb = Math.round(maxBytes / (1024 * 1024));
-        res.status(413).json({
-          error: `El archivo excede el límite máximo permitido de ${mb} MB para ${
-            kind === 'video' ? 'video' : kind === 'audio' ? 'audio' : 'portada'
-          }.`,
+      try {
+        const session = initResumableUploadSession({
+          userId: req.authUser!.id,
+          kind,
+          fileName: String(body.fileName || 'archivo'),
+          mimeType: String(body.mimeType || 'application/octet-stream'),
+          totalSize: Number(body.totalSize || 0),
+          chunkSize: typeof body.chunkSize === 'number' ? body.chunkSize : undefined,
+          fingerprint: typeof body.fingerprint === 'string' ? body.fingerprint : undefined,
         });
+        res.json(session);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'No se pudo iniciar la subida.';
+        const status = msg.includes('Espacio insuficiente') ? 507 : 400;
+        res.status(status).json({ error: msg });
+      }
+    }
+  );
+
+  app.put(
+    '/api/feed/media/upload/chunk/:uploadId',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      streamChunkToSession(
+        req,
+        res,
+        String(req.params.uploadId || ''),
+        req.authUser!.id,
+        req.query.index
+      );
+    }
+  );
+
+  app.get(
+    '/api/feed/media/upload/status/:uploadId',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const status = getResumableUploadStatusForUser(
+        String(req.params.uploadId || ''),
+        req.authUser!.id
+      );
+      if (!status) {
+        res.status(404).json({ error: 'Sesión de carga no encontrada o expirada.' });
         return;
       }
+      res.json(status);
+    }
+  );
 
-      const rawName =
-        typeof req.headers['x-file-name'] === 'string'
-          ? decodeURIComponent(req.headers['x-file-name'])
-          : String(req.query.fileName || '');
-      const rawExt = path.extname(rawName).replace('.', '').toLowerCase();
-      const declaredMime = String(req.headers['content-type'] || '').toLowerCase();
+  app.post(
+    '/api/feed/media/upload/complete/:uploadId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await finalizeResumableUpload(
+          String(req.params.uploadId || ''),
+          req.authUser!.id
+        );
+        res.status(201).json(result);
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'No fue posible finalizar la carga del archivo.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
 
-      const verified = detectVerifiedMedia(buf, kind, declaredMime, rawExt);
-      if (!verified) {
-        res.status(400).json({
-          error:
-            kind === 'video'
-              ? 'Formato de video no compatible. Usa MP4, WebM o MOV.'
-              : kind === 'audio'
-              ? 'Formato de audio no compatible. Usa MP3, WAV, OGG, M4A o AAC.'
-              : 'Formato de portada no compatible. Usa JPG, PNG o WebP.',
-        });
+  app.delete(
+    '/api/feed/media/upload/:uploadId',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const aborted = abortResumableUploadForUser(
+        String(req.params.uploadId || ''),
+        req.authUser!.id
+      );
+      res.json({ ok: aborted });
+    }
+  );
+
+  app.get(
+    '/api/feed/media/job-status',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const mediaUrl = typeof req.query.mediaUrl === 'string' ? req.query.mediaUrl.trim() : undefined;
+      const postId = typeof req.query.postId === 'string' ? req.query.postId.trim() : undefined;
+      const job = getVideoOptimizationJob({ postId, mediaUrl });
+      if (!job) {
+        res.status(404).json({ error: 'Trabajo de optimización no encontrado.' });
         return;
       }
-
-      const storedFileName = `slb_${kind}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${verified.ext}`;
-      const targetPath = safePathInside(FEED_MEDIA_DIR, storedFileName);
-      if (!targetPath) {
-        res.status(400).json({ error: 'Ruta de almacenamiento inválida.' });
-        return;
-      }
-
-      fs.writeFileSync(targetPath, buf);
-      res.status(201).json({
-        url: `/api/feed/media/${storedFileName}`,
-        mimeType: verified.mime,
-        size: buf.length,
+      res.json({
+        jobId: job.jobId,
+        status: job.status,
+        progress: job.progress,
+        stage: job.stage,
+        mediaUrl: job.finalMediaUrl || job.rawMediaUrl,
+        posterUrl: job.posterUrl,
+        durationSec: job.durationSec ? Math.round(job.durationSec) : undefined,
+        width: job.width,
+        height: job.height,
+        originalSizeBytes: job.originalSizeBytes,
+        optimizedSizeBytes: job.optimizedSizeBytes,
       });
     }
   );
 
-  // Range-capable media streaming for Feed / Reels
-  app.get('/api/feed/media/:fileName', (req: Request, res: Response) => {
+  // Direct streaming upload endpoint for Feed / Reels / Photographs (no artificial weight limits)
+  app.post(
+    '/api/feed/media/upload',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const kindRaw = String(req.query.kind || '').toLowerCase();
+      const kind: UploadMediaKind | null =
+        kindRaw === 'video' || kindRaw === 'audio' || kindRaw === 'cover' || kindRaw === 'image'
+          ? kindRaw
+          : null;
+      if (!kind) {
+        res.status(400).json({ error: 'Tipo de archivo no válido (video, audio, cover o image).' });
+        return;
+      }
+
+      const contentLength = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(contentLength) && contentLength > 0) {
+        const spaceCheck = checkAvailableDiskSpace(contentLength);
+        if (!spaceCheck.ok) {
+          res.status(507).json({
+            error: spaceCheck.error || 'Espacio insuficiente en almacenamiento del servidor.',
+          });
+          req.resume();
+          return;
+        }
+      }
+
+      const rawNameHeader =
+        typeof req.headers['x-file-name'] === 'string'
+          ? req.headers['x-file-name']
+          : String(req.query.fileName || '');
+      let rawName = rawNameHeader;
+      try {
+        rawName = decodeURIComponent(rawNameHeader);
+      } catch {
+        // keep raw name if malformed encoding
+      }
+      const rawExt = path.extname(rawName).replace('.', '').toLowerCase();
+      const declaredMime = String(req.headers['content-type'] || '').toLowerCase();
+
+      const tmpName = `.upload_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.tmp`;
+      const tmpPath = safePathInside(FEED_MEDIA_DIR, tmpName);
+      if (!tmpPath) {
+        res.status(400).json({ error: 'Ruta de almacenamiento inválida.' });
+        return;
+      }
+
+      const writeStream = fs.createWriteStream(tmpPath);
+      const headerChunks: Buffer[] = [];
+      let headerBytes = 0;
+      let totalBytes = 0;
+      let finished = false;
+
+      const cleanupTmp = () => {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      };
+
+      const fail = (status: number, message: string) => {
+        if (finished) return;
+        finished = true;
+        writeStream.destroy();
+        cleanupTmp();
+        if (!res.headersSent) {
+          res.status(status).json({ error: message });
+        }
+      };
+
+      req.on('data', (chunk: Buffer) => {
+        if (finished) return;
+        totalBytes += chunk.length;
+        if (headerBytes < 64) {
+          const slice = chunk.subarray(0, 64 - headerBytes);
+          headerChunks.push(slice);
+          headerBytes += slice.length;
+        }
+        if (!writeStream.write(chunk)) {
+          req.pause();
+        }
+      });
+
+      writeStream.on('drain', () => {
+        if (!finished) req.resume();
+      });
+
+      writeStream.on('error', () => {
+        fail(500, 'No fue posible guardar el archivo en el servidor (verifica espacio disponible).');
+      });
+
+      req.on('aborted', () => {
+        fail(400, 'La carga del archivo fue interrumpida.');
+      });
+
+      req.on('error', () => {
+        fail(400, 'Error de conexión durante la carga del archivo.');
+      });
+
+      req.on('end', () => {
+        if (finished) return;
+        writeStream.end(() => {
+          if (finished) return;
+          if (totalBytes === 0) {
+            fail(400, 'No se recibió contenido de archivo.');
+            return;
+          }
+
+          const headerBuf = Buffer.concat(headerChunks);
+          const verifyKind: 'video' | 'audio' | 'cover' =
+            kind === 'image' ? 'cover' : kind;
+          const verified = detectVerifiedMedia(headerBuf, verifyKind, declaredMime, rawExt);
+          if (!verified) {
+            fail(
+              400,
+              verifyKind === 'video'
+                ? 'Formato de video no compatible. Usa MP4, WebM o MOV.'
+                : verifyKind === 'audio'
+                ? 'Formato de audio no compatible. Usa MP3, WAV, OGG, M4A o AAC.'
+                : 'Formato de fotografía no compatible. Usa JPG, PNG o WebP.'
+            );
+            return;
+          }
+
+          const storedPrefix = kind === 'image' ? 'image' : verifyKind;
+          const storedFileName = `slb_${storedPrefix}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${verified.ext}`;
+          const targetPath = safePathInside(FEED_MEDIA_DIR, storedFileName);
+          if (!targetPath) {
+            fail(400, 'Ruta de almacenamiento inválida.');
+            return;
+          }
+
+          try {
+            fs.renameSync(tmpPath, targetPath);
+          } catch {
+            fail(500, 'No se pudo finalizar el guardado del archivo.');
+            return;
+          }
+
+          finished = true;
+          const rawUrl = `/api/feed/media/${storedFileName}`;
+
+          if (kind === 'video') {
+            probeMediaFile(targetPath)
+              .then((probe) => {
+                if (probe.durationSec && probe.durationSec > MAX_FEED_VIDEO_PROBE_GRACE_SEC) {
+                  try {
+                    if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+                  } catch {
+                    // ignore
+                  }
+                  res.status(400).json({
+                    error: 'El video supera la duración máxima permitida de 5 minutos.',
+                  });
+                  return;
+                }
+                const job = enqueueVideoOptimization({
+                  rawMediaUrl: rawUrl,
+                  rawFilePath: targetPath,
+                  originalSizeBytes: totalBytes,
+                  durationSec: probe.durationSec,
+                  width: probe.width,
+                  height: probe.height,
+                });
+                res.status(201).json({
+                  url: rawUrl,
+                  mimeType: verified.mime,
+                  size: totalBytes,
+                  durationSec: probe.durationSec ? Math.round(probe.durationSec) : undefined,
+                  width: probe.width,
+                  height: probe.height,
+                  processingStatus: job.status,
+                  processingProgress: job.progress,
+                  jobId: job.jobId,
+                });
+              })
+              .catch(() => {
+                res.status(201).json({
+                  url: rawUrl,
+                  mimeType: verified.mime,
+                  size: totalBytes,
+                });
+              });
+            return;
+          }
+
+          if (kind === 'image' || kind === 'cover') {
+            optimizeUploadedImage(targetPath, storedFileName, verified.mime)
+              .then((opt) => {
+                res.status(201).json({
+                  url: opt.url,
+                  originalUrl: opt.originalUrl,
+                  optimizedUrl: opt.optimizedUrl,
+                  mimeType: opt.mimeType,
+                  size: opt.size,
+                  originalSize: opt.originalSize,
+                  width: opt.width,
+                  height: opt.height,
+                });
+              })
+              .catch(() => {
+                res.status(201).json({
+                  url: rawUrl,
+                  mimeType: verified.mime,
+                  size: totalBytes,
+                });
+              });
+            return;
+          }
+
+          res.status(201).json({
+            url: rawUrl,
+            mimeType: verified.mime,
+            size: totalBytes,
+          });
+        });
+      });
+    }
+  );
+
+  // Range-capable media streaming for Feed / Reels / Audio / Store demos (supports GET & HEAD)
+  // Chunked 206 windows stay well under Cloud Run / proxy 32 MiB HTTP/1.1 response limits.
+  const DEFAULT_MEDIA_STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB per open-ended Range response
+  const MAX_MEDIA_STREAM_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB hard per-response cap
+  const LARGE_UNRANGED_MEDIA_THRESHOLD_BYTES = 16 * 1024 * 1024;
+
+  const handleServeFeedMedia = (req: Request, res: Response) => {
     const fileName = String(req.params.fileName || '');
     const resolved = safePathInside(FEED_MEDIA_DIR, fileName);
     if (!resolved || !fs.existsSync(resolved)) {
@@ -1129,39 +1952,125 @@ async function startServer() {
     }
 
     const ext = path.extname(resolved).replace('.', '').toLowerCase();
-    const contentType = FEED_EXT_TO_MIME[ext] || 'application/octet-stream';
+    const contentType =
+      ext === 'webm' && path.basename(resolved).startsWith('slb_audio_')
+        ? 'audio/webm'
+        : FEED_EXT_TO_MIME[ext] || 'application/octet-stream';
     const stat = fs.statSync(resolved);
     const total = stat.size;
     const range = req.headers.range;
+    const isMediaStream =
+      contentType.startsWith('video/') || contentType.startsWith('audio/');
+    const forceDownload = req.query.download === '1';
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'public, max-age=604800');
+    res.setHeader('Vary', 'Range');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
     res.setHeader('Content-Type', contentType);
 
-    if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-      if (!match) {
-        res.status(416).end();
-        return;
-      }
-      const start = match[1] ? Number(match[1]) : 0;
-      const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-      if (Number.isNaN(start) || Number.isNaN(end) || start >= total || end < start) {
-        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
-        return;
-      }
+    if (total === 0) {
+      res.setHeader('Content-Length', '0');
+      res.status(200).end();
+      return;
+    }
+
+    const serveRangeSlice = (start: number, end: number) => {
       const chunkSize = end - start + 1;
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
       res.setHeader('Content-Length', String(chunkSize));
-      fs.createReadStream(resolved, { start, end }).pipe(res);
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(resolved, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+    };
+
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match || (!match[1] && !match[2])) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+
+      let start: number;
+      let end: number;
+
+      if (!match[1] && match[2]) {
+        // Suffix byte range: bytes=-N
+        const suffixLen = Number(match[2]);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        start = Math.max(0, total - suffixLen);
+        end = Math.min(total - 1, start + MAX_MEDIA_STREAM_CHUNK_BYTES - 1);
+      } else {
+        start = Number(match[1]);
+        if (match[2]) {
+          const requestedEnd = Number(match[2]);
+          end = Math.min(requestedEnd, total - 1, start + MAX_MEDIA_STREAM_CHUNK_BYTES - 1);
+        } else {
+          // Open-ended Range (e.g. Range: bytes=0-): cap chunk to 4 MiB so Cloud Run never aborts >32 MiB
+          end = Math.min(total - 1, start + DEFAULT_MEDIA_STREAM_CHUNK_BYTES - 1);
+        }
+      }
+
+      if (
+        Number.isNaN(start) ||
+        Number.isNaN(end) ||
+        start < 0 ||
+        start >= total ||
+        end < start
+      ) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+
+      serveRangeSlice(start, end);
+      return;
+    }
+
+    // If a client or proxy sends an un-ranged GET for a >16 MiB video/audio stream,
+    // initiate progressive 206 streaming from byte 0 instead of overflowing Cloud Run's 32 MiB cap.
+    if (
+      req.method === 'GET' &&
+      !forceDownload &&
+      isMediaStream &&
+      total > LARGE_UNRANGED_MEDIA_THRESHOLD_BYTES
+    ) {
+      const end = Math.min(total - 1, DEFAULT_MEDIA_STREAM_CHUNK_BYTES - 1);
+      serveRangeSlice(0, end);
       return;
     }
 
     res.setHeader('Content-Length', String(total));
-    fs.createReadStream(resolved).pipe(res);
-  });
+    if (req.method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    const stream = fs.createReadStream(resolved);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
+  };
+
+  app.head('/api/feed/media/:fileName', handleServeFeedMedia);
+  app.get('/api/feed/media/:fileName', handleServeFeedMedia);
 
   // List Feed / Reels posts (paginated, supports tab=all|reels|audio|following, authorId)
   app.get('/api/feed', (req: AuthenticatedRequest, res: Response) => {
@@ -1246,6 +2155,10 @@ async function startServer() {
   app.post('/api/feed', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = getDb();
     const authUser = req.authUser!;
+    if (isFeatureRestricted(authUser, 'publicar_feed')) {
+      res.status(403).json({ error: getFeatureRestrictionMessage('publicar_feed') });
+      return;
+    }
     const body = (req.body || {}) as Record<string, unknown>;
 
     const mediaType: FeedMediaType | null =
@@ -1271,15 +2184,28 @@ async function startServer() {
       return;
     }
 
-    if (durationSec && mediaType === 'video' && durationSec > 300) {
+    if (durationSec && mediaType === 'video' && durationSec > MAX_FEED_VIDEO_DURATION_SEC) {
       res.status(400).json({
-        error: 'El video supera la duración máxima gratuita de 5 minutos (300 segundos).',
+        error: 'El video supera la duración máxima permitida de 5 minutos (300 segundos).',
       });
       return;
     }
     if (durationSec && mediaType === 'audio' && durationSec > 600) {
       res.status(400).json({
         error: 'El audio supera la duración máxima gratuita de 10 minutos (600 segundos).',
+      });
+      return;
+    }
+
+    const activeVideoJob =
+      mediaType === 'video' ? getVideoOptimizationJob({ mediaUrl }) : null;
+    if (
+      mediaType === 'video' &&
+      activeVideoJob?.durationSec &&
+      activeVideoJob.durationSec > MAX_FEED_VIDEO_PROBE_GRACE_SEC
+    ) {
+      res.status(400).json({
+        error: 'El video supera la duración máxima permitida de 5 minutos (300 segundos).',
       });
       return;
     }
@@ -1292,16 +2218,22 @@ async function startServer() {
         const sanitizedCover = sanitizeImageInput(coverUrlRaw);
         if (sanitizedCover) coverUrl = sanitizedCover;
       }
+    } else if (activeVideoJob?.posterUrl) {
+      coverUrl = activeVideoJob.posterUrl;
     }
 
     if (!Array.isArray(db.feedPosts)) db.feedPosts = [];
 
     // Anti-duplicate guard (double clicks / retries within 15 seconds)
     const nowMs = Date.now();
+    const effectiveInitialUrl =
+      activeVideoJob?.status === 'ready' && activeVideoJob.finalMediaUrl
+        ? activeVideoJob.finalMediaUrl
+        : mediaUrl;
     const recentDup = db.feedPosts.find(
       (p) =>
         p.authorUserId === authUser.id &&
-        p.mediaUrl === mediaUrl &&
+        (p.mediaUrl === mediaUrl || p.mediaUrl === effectiveInitialUrl) &&
         nowMs - new Date(p.createdAt).getTime() < 15000
     );
     if (recentDup) {
@@ -1310,8 +2242,13 @@ async function startServer() {
     }
 
     const authorMeta = resolveUserSocialMeta(authUser.id, db);
+    const newPostId = `post-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    if (activeVideoJob) {
+      attachPostToOptimizationJob(newPostId, mediaUrl);
+    }
+
     const newPost: FeedPost = {
-      id: `post-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      id: newPostId,
       authorUserId: authUser.id,
       authorName: authorMeta.name,
       authorAlias: authorMeta.alias,
@@ -1321,12 +2258,21 @@ async function startServer() {
       authorManualBadgeTier: authorMeta.manualBadgeTier,
       isOwnerAccount: authorMeta.isOwnerAccount,
       mediaType,
-      mediaUrl,
+      mediaUrl: effectiveInitialUrl,
       coverUrl,
       title: title || undefined,
       categoryTag,
       description,
-      durationSec,
+      durationSec:
+        durationSec ??
+        (activeVideoJob?.durationSec ? Math.round(activeVideoJob.durationSec) : undefined),
+      processingStatus: activeVideoJob ? activeVideoJob.status : 'ready',
+      processingProgress: activeVideoJob ? activeVideoJob.progress : 100,
+      processingStage: activeVideoJob?.stage,
+      videoWidth: activeVideoJob?.width,
+      videoHeight: activeVideoJob?.height,
+      originalSizeBytes: activeVideoJob?.originalSizeBytes,
+      optimizedSizeBytes: activeVideoJob?.optimizedSizeBytes,
       createdAt: new Date().toISOString(),
       likes: [],
       savedBy: [],
@@ -1401,7 +2347,7 @@ async function startServer() {
     res.json({ ok: true, deletedPostId: post.id });
   });
 
-  // Toggle Like on Feed post (1 per user enforced server-side)
+  // Toggle Like on Feed post (1 per user enforced server-side; supports forceLike for double tap)
   app.post('/api/feed/:postId/like', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = getDb();
     const post = (db.feedPosts || []).find((p) => p.id === req.params.postId);
@@ -1411,10 +2357,15 @@ async function startServer() {
     }
     if (!Array.isArray(post.likes)) post.likes = [];
     const uid = req.authUser!.id;
+    const forceLike = Boolean(req.body?.forceLike);
     const idx = post.likes.indexOf(uid);
     let likedByMe = false;
 
     if (idx !== -1) {
+      if (forceLike) {
+        res.json({ likedByMe: true, likesCount: post.likes.length, alreadyLiked: true });
+        return;
+      }
       post.likes.splice(idx, 1);
       likedByMe = false;
     } else {
@@ -1431,6 +2382,99 @@ async function startServer() {
 
     saveDb(db);
     res.json({ likedByMe, likesCount: post.likes.length });
+  });
+
+  // Increment view on Feed post
+  app.post('/api/feed/:postId/view', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const post = (db.feedPosts || []).find((p) => p.id === req.params.postId);
+    if (!post || post.isHidden) {
+      res.status(404).json({ error: 'Publicación no encontrada.' });
+      return;
+    }
+    if (!Array.isArray(post.viewedBy)) post.viewedBy = [];
+    post.viewsCount = (post.viewsCount || 0) + 1;
+    post.viewedBy.push({
+      userId: req.authUser?.id,
+      viewedAt: new Date().toISOString(),
+    });
+    if (post.viewedBy.length > 5000) {
+      post.viewedBy = post.viewedBy.slice(-5000);
+    }
+    saveDb(db);
+    res.json({ ok: true, viewsCount: post.viewsCount });
+  });
+
+  // Record share on Feed post
+  app.post('/api/feed/:postId/share', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const post = (db.feedPosts || []).find((p) => p.id === req.params.postId);
+    if (!post || post.isHidden) {
+      res.status(404).json({ error: 'Publicación no encontrada.' });
+      return;
+    }
+    if (!Array.isArray(post.shares)) post.shares = [];
+    post.sharesCount = (post.sharesCount || 0) + 1;
+    post.shares.push({
+      userId: req.authUser?.id,
+      sharedAt: new Date().toISOString(),
+      platform: typeof req.body?.platform === 'string' ? req.body.platform.slice(0, 50) : 'direct',
+    });
+    saveDb(db);
+    res.json({ ok: true, sharesCount: post.sharesCount });
+  });
+
+  // Inspect interactions on Feed post
+  app.get('/api/feed/:postId/interactions', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const post = (db.feedPosts || []).find((p) => p.id === req.params.postId);
+    if (!post) {
+      res.status(404).json({ error: 'Publicación no encontrada.' });
+      return;
+    }
+    const likesArr = Array.isArray(post.likes) ? post.likes : [];
+    const savedArr = Array.isArray(post.savedBy) ? post.savedBy : [];
+    const commentsArr = Array.isArray(post.comments) ? post.comments : [];
+
+    const likedUsers = likesArr.map((uid) => {
+      const meta = resolveUserSocialMeta(uid, db);
+      return {
+        userId: uid,
+        name: meta.name,
+        artistAlias: meta.alias,
+        avatarUrl: meta.avatar,
+        role: meta.role,
+        planTier: meta.planTier,
+        manualBadgeTier: meta.manualBadgeTier,
+        isOwnerAccount: meta.isOwnerAccount,
+      };
+    });
+
+    const savedUsers = savedArr.map((uid) => {
+      const meta = resolveUserSocialMeta(uid, db);
+      return {
+        userId: uid,
+        name: meta.name,
+        artistAlias: meta.alias,
+        avatarUrl: meta.avatar,
+        role: meta.role,
+        planTier: meta.planTier,
+        manualBadgeTier: meta.manualBadgeTier,
+        isOwnerAccount: meta.isOwnerAccount,
+      };
+    });
+
+    res.json({
+      postId: post.id,
+      viewsCount: post.viewsCount || 0,
+      sharesCount: post.sharesCount || 0,
+      likesCount: likesArr.length,
+      commentsCount: commentsArr.length,
+      likedUsers,
+      savedUsers,
+      comments: commentsArr,
+      shares: Array.isArray(post.shares) ? post.shares : [],
+    });
   });
 
   // Toggle Save on Feed post (strictly private per user)
@@ -1461,6 +2505,10 @@ async function startServer() {
   // Add Comment / Reply on Feed post
   app.post('/api/feed/:postId/comments', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const db = getDb();
+    if (isFeatureRestricted(req.authUser, 'publicar_feed')) {
+      res.status(403).json({ error: getFeatureRestrictionMessage('publicar_feed') });
+      return;
+    }
     const post = (db.feedPosts || []).find((p) => p.id === req.params.postId);
     if (!post || post.isHidden) {
       res.status(404).json({ error: 'Publicación no encontrada.' });
@@ -1655,6 +2703,16 @@ async function startServer() {
       .filter((n) => n.userId === uid)
       .slice(0, 60)
       .map((n) => {
+        if (
+          n.type === 'report_received' ||
+          n.type === 'report_update' ||
+          n.type === 'new_user_report' ||
+          n.type === 'account_warning' ||
+          n.type === 'account_restriction' ||
+          n.type === 'account_reactivated'
+        ) {
+          return n;
+        }
         const actorMeta = resolveUserSocialMeta(n.actorUserId, db);
         return {
           ...n,
@@ -1686,6 +2744,602 @@ async function startServer() {
     saveDb(db);
     const unreadCount = (db.notifications || []).filter((n) => n.userId === uid && !n.read).length;
     res.json({ ok: true, unreadCount });
+  });
+
+  // ==========================================
+  // STORE PRODUCT SOCIAL INTERACTIONS & METRICS
+  // ==========================================
+
+  // 1. Toggle or Force Like on Product (🎵 Note like)
+  app.post('/api/products/:productId/like', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    if (!Array.isArray(product.likes)) product.likes = [];
+    const uid = req.authUser!.id;
+    const forceLike = Boolean(req.body?.forceLike);
+    const idx = product.likes.indexOf(uid);
+    let likedByMe = false;
+
+    if (idx !== -1) {
+      if (forceLike) {
+        res.json({ likedByMe: true, likesCount: product.likes.length, alreadyLiked: true });
+        return;
+      }
+      product.likes.splice(idx, 1);
+      likedByMe = false;
+    } else {
+      product.likes.push(uid);
+      likedByMe = true;
+      const vendor = db.vendors.find((v) => v.id === product.producerId);
+      if (vendor?.userId) {
+        pushFeedNotification(db, {
+          targetUserId: vendor.userId,
+          actorUser: req.authUser!,
+          type: 'like',
+          title: 'Nuevo Me gusta en tu producto musical 🎵',
+          message: `${req.authUser!.artistAlias || req.authUser!.name} dio me gusta a ${product.title}`,
+        });
+      }
+    }
+    product.likesCount = product.likes.length;
+    saveDb(db);
+    res.json({ likedByMe, likesCount: product.likes.length });
+  });
+
+  // 2. Toggle Save on Product
+  app.post('/api/products/:productId/save', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    if (!Array.isArray(product.savedBy)) product.savedBy = [];
+    const uid = req.authUser!.id;
+    const idx = product.savedBy.indexOf(uid);
+    let savedByMe = false;
+    if (idx !== -1) {
+      product.savedBy.splice(idx, 1);
+      savedByMe = false;
+    } else {
+      product.savedBy.push(uid);
+      savedByMe = true;
+    }
+    saveDb(db);
+    res.json({ savedByMe });
+  });
+
+  // 3. Add Comment to Product («¡Hey bro, me gustó esa canción!»)
+  app.post('/api/products/:productId/comments', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    const rawContent = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!rawContent || rawContent.length < 2) {
+      res.status(400).json({ error: 'El comentario debe contener al menos 2 caracteres.' });
+      return;
+    }
+    if (rawContent.length > 500) {
+      res.status(400).json({ error: 'El comentario no puede superar los 500 caracteres.' });
+      return;
+    }
+    if (!Array.isArray(product.comments)) product.comments = [];
+    const actorMeta = resolveUserSocialMeta(req.authUser!.id, db);
+    const newComment: ProductComment = {
+      id: `pcom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      productId: product.id,
+      authorUserId: req.authUser!.id,
+      authorName: actorMeta.name,
+      authorAlias: actorMeta.alias,
+      authorAvatar: actorMeta.avatar,
+      authorRole: actorMeta.role,
+      authorPlanTier: actorMeta.planTier,
+      authorManualBadgeTier: actorMeta.manualBadgeTier,
+      isOwnerAccount: actorMeta.isOwnerAccount,
+      content: rawContent,
+      createdAt: new Date().toISOString(),
+    };
+    product.comments.push(newComment);
+    product.commentsCount = product.comments.length;
+
+    const vendor = db.vendors.find((v) => v.id === product.producerId);
+    if (vendor?.userId) {
+      pushFeedNotification(db, {
+        targetUserId: vendor.userId,
+        actorUser: req.authUser!,
+        type: 'comment',
+        title: 'Nuevo comentario en tu producto musical',
+        message: `${actorMeta.alias}: "${rawContent.slice(0, 60)}"`,
+      });
+    }
+
+    saveDb(db);
+    res.json({ comment: newComment, commentsCount: product.comments.length });
+  });
+
+  // 4. Delete Comment on Product
+  app.delete('/api/products/:productId/comments/:commentId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    if (!Array.isArray(product.comments)) product.comments = [];
+    const comment = product.comments.find((c) => c.id === req.params.commentId);
+    if (!comment) {
+      res.status(404).json({ error: 'Comentario no encontrado.' });
+      return;
+    }
+    const vendor = db.vendors.find((v) => v.id === product.producerId);
+    const canDelete =
+      comment.authorUserId === req.authUser!.id ||
+      vendor?.userId === req.authUser!.id ||
+      req.authUser!.role === 'OWNER' ||
+      req.authUser!.role === 'admin';
+    if (!canDelete) {
+      res.status(403).json({ error: 'No tienes permiso para eliminar este comentario.' });
+      return;
+    }
+    product.comments = product.comments.filter((c) => c.id !== comment.id);
+    product.commentsCount = product.comments.length;
+    saveDb(db);
+    res.json({ ok: true, commentId: comment.id });
+  });
+
+  // 5. Share Product
+  app.post('/api/products/:productId/share', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    if (!Array.isArray(product.shares)) product.shares = [];
+    product.shares.push({
+      userId: req.authUser?.id,
+      sharedAt: new Date().toISOString(),
+      platform: typeof req.body?.platform === 'string' ? req.body.platform.slice(0, 50) : 'direct',
+    });
+    product.sharesCount = product.shares.length;
+    saveDb(db);
+    res.json({ ok: true, sharesCount: product.sharesCount });
+  });
+
+  // 6. View Product (increment views counter)
+  app.post('/api/products/:productId/view', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    product.viewsCount = (product.viewsCount || 0) + 1;
+    saveDb(db);
+    res.json({ ok: true, viewsCount: product.viewsCount });
+  });
+
+  // 7. Play Product Demo / Beat / Song (Requires strictly >= 5 seconds of continuous listening)
+  app.post('/api/products/:productId/play', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    const durationSec = Number(req.body?.durationSec) || 0;
+    if (durationSec < 5) {
+      res.status(400).json({ error: 'La reproducción solo se contabiliza tras 5 segundos de escucha continua.' });
+      return;
+    }
+    if (!Array.isArray(db.productPlays)) db.productPlays = [];
+    product.playsCount = (product.playsCount || 0) + 1;
+    db.productPlays.push({
+      id: `play-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      productId: product.id,
+      userId: req.authUser?.id,
+      playedAt: new Date().toISOString(),
+      durationSec: Math.round(durationSec),
+    });
+    if (db.productPlays.length > 50000) {
+      db.productPlays = db.productPlays.slice(-50000);
+    }
+    saveDb(db);
+    res.json({ ok: true, playsCount: product.playsCount });
+  });
+
+  // 8. Get Product Interactions summary
+  app.get('/api/products/:productId/interactions', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const product = (db.products || []).find((p) => p.id === req.params.productId);
+    if (!product) {
+      res.status(404).json({ error: 'Producto no encontrado.' });
+      return;
+    }
+    const likesArr = Array.isArray(product.likes) ? product.likes : [];
+    const savedArr = Array.isArray(product.savedBy) ? product.savedBy : [];
+    const commentsArr = Array.isArray(product.comments) ? product.comments : [];
+    const playsArr = (db.productPlays || []).filter((pl) => pl.productId === product.id);
+
+    const likedUsers = likesArr.map((uid) => {
+      const meta = resolveUserSocialMeta(uid, db);
+      return {
+        userId: uid,
+        name: meta.name,
+        artistAlias: meta.alias,
+        avatarUrl: meta.avatar,
+        role: meta.role,
+        planTier: meta.planTier,
+        manualBadgeTier: meta.manualBadgeTier,
+        isOwnerAccount: meta.isOwnerAccount,
+      };
+    });
+
+    const savedUsers = savedArr.map((uid) => {
+      const meta = resolveUserSocialMeta(uid, db);
+      return {
+        userId: uid,
+        name: meta.name,
+        artistAlias: meta.alias,
+        avatarUrl: meta.avatar,
+        role: meta.role,
+      };
+    });
+
+    const recentPlays = playsArr.slice(-20).reverse().map((pl) => {
+      const meta = pl.userId ? resolveUserSocialMeta(pl.userId, db) : null;
+      return {
+        userId: pl.userId,
+        name: meta ? meta.name : 'Oyente Anónimo',
+        artistAlias: meta ? meta.alias : 'Oyente Anónimo',
+        avatarUrl: meta?.avatar,
+        playedAt: pl.playedAt,
+        durationSec: pl.durationSec,
+      };
+    });
+
+    res.json({
+      productId: product.id,
+      likesCount: likesArr.length,
+      savedCount: savedArr.length,
+      sharesCount: product.sharesCount || 0,
+      viewsCount: product.viewsCount || 0,
+      playsCount: product.playsCount || 0,
+      commentsCount: commentsArr.length,
+      likedUsers,
+      savedUsers,
+      comments: commentsArr,
+      recentPlays,
+    });
+  });
+
+  // ==========================================
+  // PROFILE VISITS & HISTORY (TIKTOK STYLE)
+  // ==========================================
+
+  // 1. Get my visitor history with mutual consent rule
+  app.get('/api/profile/visits', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const myUser = db.users.find((u) => u.id === req.authUser!.id);
+    if (!myUser) {
+      res.status(404).json({ error: 'Usuario no encontrado.' });
+      return;
+    }
+    const myViewsEnabled = myUser.profileViewsEnabled !== false;
+
+    if (!myViewsEnabled) {
+      res.json({
+        enabled: false,
+        visits: [],
+        totalVisits: (db.profileVisits || []).filter((v) => v.targetUserId === myUser.id).length,
+      });
+      return;
+    }
+
+    const allVisits = (db.profileVisits || []).filter((v) => v.targetUserId === myUser.id);
+    // Mutual consent: only show visitors who also have profileViewsEnabled !== false
+    const filteredVisits = allVisits.filter((visit) => {
+      const visitor = db.users.find((u) => u.id === visit.visitorUserId);
+      return visitor ? visitor.profileViewsEnabled !== false : false;
+    });
+
+    filteredVisits.sort((a, b) => new Date(b.visitedAt).getTime() - new Date(a.visitedAt).getTime());
+
+    const enriched = filteredVisits.map((v) => {
+      const meta = resolveUserSocialMeta(v.visitorUserId, db);
+      return {
+        ...v,
+        visitorName: meta.name,
+        visitorAlias: meta.alias,
+        visitorAvatar: meta.avatar,
+        visitorRole: meta.role,
+        visitorPlanTier: meta.planTier,
+        visitorBadgeTier: meta.manualBadgeTier,
+        isVisitorOwner: meta.isOwnerAccount,
+      };
+    });
+
+    res.json({
+      enabled: true,
+      visits: enriched,
+      totalVisits: allVisits.length,
+    });
+  });
+
+  // 2. Update my profile views privacy setting (toggle on/off)
+  app.put('/api/profile/visits/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const myUser = db.users.find((u) => u.id === req.authUser!.id);
+    if (!myUser) {
+      res.status(404).json({ error: 'Usuario no encontrado.' });
+      return;
+    }
+    const enabled = Boolean(req.body?.enabled);
+    myUser.profileViewsEnabled = enabled;
+    saveDb(db);
+    res.json({ ok: true, profileViewsEnabled: enabled });
+  });
+
+  // 3. Record a profile visit
+  app.post('/api/profile/visits/record/:targetUserId', (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const targetUserId = String(req.params.targetUserId || '').trim();
+    if (!targetUserId) {
+      res.status(400).json({ error: 'ID de usuario requerido.' });
+      return;
+    }
+    const targetUser = db.users.find((u) => u.id === targetUserId);
+    if (!targetUser) {
+      res.status(404).json({ error: 'Usuario destino no encontrado.' });
+      return;
+    }
+
+    if (!Array.isArray(db.profileVisits)) db.profileVisits = [];
+    const visitorUser = req.authUser;
+
+    if (visitorUser && visitorUser.id !== targetUserId) {
+      const meta = resolveUserSocialMeta(visitorUser.id, db);
+      const existing = db.profileVisits.find(
+        (pv) => pv.targetUserId === targetUserId && pv.visitorUserId === visitorUser.id
+      );
+      if (existing) {
+        existing.visitedAt = new Date().toISOString();
+        existing.visitorName = meta.name;
+        existing.visitorAlias = meta.alias;
+        existing.visitorAvatar = meta.avatar;
+      } else {
+        db.profileVisits.push({
+          id: `pvis-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          targetUserId,
+          visitorUserId: visitorUser.id,
+          visitorName: meta.name,
+          visitorAlias: meta.alias,
+          visitorAvatar: meta.avatar,
+          visitorRole: meta.role,
+          visitorPlanTier: meta.planTier,
+          visitorBadgeTier: meta.manualBadgeTier,
+          isVisitorOwner: meta.isOwnerAccount,
+          visitedAt: new Date().toISOString(),
+        });
+      }
+      if (db.profileVisits.length > 10000) {
+        db.profileVisits = db.profileVisits.slice(-10000);
+      }
+    }
+
+    targetUser.profileViewsCount = (targetUser.profileViewsCount || 0) + 1;
+    saveDb(db);
+    res.json({ ok: true, viewsCount: targetUser.profileViewsCount });
+  });
+
+  // ==========================================
+  // CREATOR & ADMIN ANALYTICS
+  // ==========================================
+
+  // Creator analytics endpoint
+  app.get('/api/creator/analytics', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const myUser = req.authUser!;
+    const vendor = db.vendors.find((v) => v.userId === myUser.id);
+
+    const myPosts = (db.feedPosts || []).filter((p) => p.authorUserId === myUser.id);
+    const myProducts = vendor ? (db.products || []).filter((p) => p.producerId === vendor.id) : [];
+
+    let totalVideoViews = 0;
+    let totalPostLikes = 0;
+    let totalPostComments = 0;
+    let totalPostShares = 0;
+    for (const post of myPosts) {
+      totalVideoViews += post.viewsCount || 0;
+      totalPostLikes += Array.isArray(post.likes) ? post.likes.length : 0;
+      totalPostComments += Array.isArray(post.comments) ? post.comments.length : 0;
+      totalPostShares += post.sharesCount || (Array.isArray(post.shares) ? post.shares.length : 0);
+    }
+
+    let totalProductViews = 0;
+    let totalProductPlays = 0;
+    let totalProductLikes = 0;
+    let totalProductComments = 0;
+    let totalProductShares = 0;
+    for (const prod of myProducts) {
+      totalProductViews += prod.viewsCount || 0;
+      totalProductPlays += prod.playsCount || 0;
+      totalProductLikes += Array.isArray(prod.likes) ? prod.likes.length : 0;
+      totalProductComments += Array.isArray(prod.comments) ? prod.comments.length : 0;
+      totalProductShares += prod.sharesCount || (Array.isArray(prod.shares) ? prod.shares.length : 0);
+    }
+
+    const profileVisits = (db.profileVisits || []).filter((pv) => pv.targetUserId === myUser.id);
+
+    res.json({
+      creatorId: myUser.id,
+      vendorId: vendor?.id,
+      profileViewsCount: profileVisits.length,
+      totalPlays: totalVideoViews + totalProductPlays,
+      totalLikesReceived: totalPostLikes + totalProductLikes,
+      totalCommentsReceived: totalPostComments + totalProductComments,
+      totalSharesCount: totalPostShares + totalProductShares,
+      postsBreakdown: myPosts.map((p) => ({
+        id: p.id,
+        title: p.title || p.categoryTag,
+        mediaType: p.mediaType,
+        coverUrl: p.coverUrl,
+        viewsCount: p.viewsCount || 0,
+        likesCount: Array.isArray(p.likes) ? p.likes.length : 0,
+        commentsCount: Array.isArray(p.comments) ? p.comments.length : 0,
+        sharesCount: p.sharesCount || 0,
+        createdAt: p.createdAt,
+      })),
+      productsBreakdown: myProducts.map((p) => ({
+        id: p.id,
+        title: p.title,
+        category: p.category,
+        coverUrl: p.coverUrl,
+        price: p.price,
+        currency: p.currency,
+        viewsCount: p.viewsCount || 0,
+        playsCount: p.playsCount || 0,
+        likesCount: Array.isArray(p.likes) ? p.likes.length : 0,
+        commentsCount: Array.isArray(p.comments) ? p.comments.length : 0,
+        sharesCount: p.sharesCount || 0,
+        salesCount: p.salesCount || 0,
+        createdAt: p.createdAt,
+      })),
+      recentVisitors: profileVisits.slice(-10).reverse().map((pv) => {
+        const meta = resolveUserSocialMeta(pv.visitorUserId, db);
+        return {
+          userId: pv.visitorUserId,
+          name: meta.name,
+          artistAlias: meta.alias,
+          avatarUrl: meta.avatar,
+          visitedAt: pv.visitedAt,
+        };
+      }),
+    });
+  });
+
+  // Admin general analytics endpoint
+  app.get('/api/admin/analytics', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser?.role !== 'OWNER' && req.authUser?.role !== 'admin') {
+      res.status(403).json({ error: 'Acceso restringido a administradores.' });
+      return;
+    }
+    const db = getDb();
+    let totalFeedViews = 0;
+    let totalReelPlays = 0;
+    let totalPostLikes = 0;
+    let totalPostComments = 0;
+    let totalPostShares = 0;
+
+    for (const post of db.feedPosts || []) {
+      totalFeedViews += post.viewsCount || 0;
+      if (post.mediaType === 'video') {
+        totalReelPlays += post.viewsCount || 0;
+      }
+      totalPostLikes += Array.isArray(post.likes) ? post.likes.length : 0;
+      totalPostComments += Array.isArray(post.comments) ? post.comments.length : 0;
+      totalPostShares += post.sharesCount || 0;
+    }
+
+    let totalDemoPlays = 0;
+    let totalProductLikes = 0;
+    let totalProductComments = 0;
+    let totalProductShares = 0;
+    let totalProductViews = 0;
+
+    for (const prod of db.products || []) {
+      totalProductViews += prod.viewsCount || 0;
+      totalDemoPlays += prod.playsCount || 0;
+      totalProductLikes += Array.isArray(prod.likes) ? prod.likes.length : 0;
+      totalProductComments += Array.isArray(prod.comments) ? prod.comments.length : 0;
+      totalProductShares += prod.sharesCount || 0;
+    }
+
+    const totalProfileVisits = (db.profileVisits || []).length;
+    const totalGlobalViews = totalFeedViews + totalProductViews + totalProfileVisits;
+    const totalGlobalLikes = totalPostLikes + totalProductLikes;
+    const totalGlobalComments = totalPostComments + totalProductComments;
+    const totalGlobalShares = totalPostShares + totalProductShares;
+
+    // Top Reels
+    const topReels = (db.feedPosts || [])
+      .filter((p) => p.mediaType === 'video' && !p.isHidden)
+      .sort((a, b) => ((b.viewsCount || 0) + (b.likes?.length || 0) * 2) - ((a.viewsCount || 0) + (a.likes?.length || 0) * 2))
+      .slice(0, 8)
+      .map((p) => ({
+        id: p.id,
+        title: p.title || p.categoryTag,
+        authorAlias: p.authorAlias,
+        authorUserId: p.authorUserId,
+        viewsCount: p.viewsCount || 0,
+        likesCount: p.likes?.length || 0,
+        commentsCount: p.comments?.length || 0,
+        coverUrl: p.coverUrl,
+      }));
+
+    // Top Products
+    const topProducts = (db.products || [])
+      .slice()
+      .sort((a, b) => ((b.playsCount || 0) + (b.likes?.length || 0) * 2 + (b.salesCount || 0) * 5) - ((a.playsCount || 0) + (a.likes?.length || 0) * 2 + (a.salesCount || 0) * 5))
+      .slice(0, 8)
+      .map((p) => ({
+        id: p.id,
+        title: p.title,
+        producerName: p.producerName,
+        category: p.category,
+        playsCount: p.playsCount || 0,
+        likesCount: p.likes?.length || 0,
+        salesCount: p.salesCount || 0,
+        coverUrl: p.coverUrl,
+      }));
+
+    // Top Creators
+    const creatorStatsMap = new Map<string, { userId: string; alias: string; avatarUrl?: string; totalEngagement: number; postsCount: number; productsCount: number }>();
+    for (const u of db.users || []) {
+      const likes = computeTotalLikesReceived(u.id, db);
+      const visits = (db.profileVisits || []).filter((pv) => pv.targetUserId === u.id).length;
+      creatorStatsMap.set(u.id, {
+        userId: u.id,
+        alias: u.artistAlias || u.name,
+        avatarUrl: u.avatarUrl,
+        totalEngagement: likes * 2 + visits,
+        postsCount: (db.feedPosts || []).filter((p) => p.authorUserId === u.id).length,
+        productsCount: (db.products || []).filter((p) => {
+          const v = db.vendors.find((ven) => ven.id === p.producerId);
+          return v?.userId === u.id;
+        }).length,
+      });
+    }
+
+    const topCreators = Array.from(creatorStatsMap.values())
+      .filter((c) => c.postsCount > 0 || c.productsCount > 0)
+      .sort((a, b) => b.totalEngagement - a.totalEngagement)
+      .slice(0, 6);
+
+    res.json({
+      totalGlobalViews,
+      totalReelPlays,
+      totalDemoPlays,
+      totalFeedViews,
+      totalProductViews,
+      totalProfileVisits,
+      totalGlobalLikes,
+      totalGlobalComments,
+      totalGlobalShares,
+      topReels,
+      topProducts,
+      topCreators,
+      totalUsers: (db.users || []).length,
+      totalProducts: (db.products || []).length,
+      totalPosts: (db.feedPosts || []).length,
+    });
   });
 
   // OTP & Account Security Helpers (strictly real channels, no code leaks)
@@ -1967,6 +3621,17 @@ async function startServer() {
       return;
     }
     const db = getDb();
+    let activeToken = req.authToken || null;
+    if (req.authTokenPayload && shouldRefreshSessionToken(req.authTokenPayload)) {
+      activeToken = signSessionToken(
+        req.authUser.id,
+        req.authUser.role,
+        req.authUser.tokenVersion ?? 1,
+        req.authSessionId
+      );
+      setSessionCookie(req, res, activeToken);
+    }
+
     const rawVendor = db.vendors.find((v) => v.userId === req.authUser?.id) || null;
     const vendor = sanitizeVendorResponse(rawVendor, db, req.authUser);
     const pendingApplication =
@@ -1979,6 +3644,7 @@ async function startServer() {
     const followStats = computeUserFollowStats(req.authUser.id, db, req.authUser.id);
 
     res.json({
+      token: activeToken,
       user: {
         ...sanitizeUserResponse(req.authUser, db),
         followStats,
@@ -1987,6 +3653,23 @@ async function startServer() {
       followStats,
       pendingApplication,
       ownerClaimRequired: isOwnerClaimRequired(),
+    });
+  });
+
+  app.post('/api/auth/refresh', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const user = req.authUser!;
+    const freshToken = signSessionToken(
+      user.id,
+      user.role,
+      user.tokenVersion ?? 1,
+      req.authSessionId
+    );
+    setSessionCookie(req, res, freshToken);
+    res.json({
+      ok: true,
+      token: freshToken,
+      user: sanitizeUserResponse(user, db),
     });
   });
 
@@ -2005,6 +3688,10 @@ async function startServer() {
     const phoneNumber =
       typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '';
     const requestSeller = Boolean(body.requestSeller);
+    const accountProfileType =
+      body.accountProfileType === 'artista' ? 'artista' : 'comprador';
+    const initialBio =
+      typeof body.bio === 'string' ? body.bio.trim().slice(0, 600) : '';
 
     if (!name || !email || !email.includes('@')) {
       res.status(400).json({
@@ -2052,6 +3739,8 @@ async function startServer() {
       artistAlias: artistAlias || name,
       email,
       role: 'comprador',
+      accountProfileType,
+      bio: initialBio || undefined,
       country: country || 'Colombia',
       city: city || 'Bogotá',
       contactPhone: normalizedPhone?.e164 || undefined,
@@ -2065,6 +3754,9 @@ async function startServer() {
       twoFactorMethod: null,
       tokenVersion: 1,
       status: 'activo',
+      restrictedFeatures: [],
+      warningsCount: 0,
+      identityVerificationStatus: 'no_verificado',
       joinedAt: today,
       passwordHash: hashPassword(password),
     };
@@ -2133,9 +3825,11 @@ async function startServer() {
       ctaUrl: verifyUrl,
     });
 
-    const token = signSessionToken(newUser.id, newUser.role, newUser.tokenVersion ?? 1);
+    const session = createAndAttachUserSession(req, res, db, newUser, {
+      markTrusted: true,
+    });
     res.status(201).json({
-      token,
+      token: session.token,
       user: sanitizeUserResponse(newUser, db),
       vendor: null,
       pendingApplication: application,
@@ -2175,8 +3869,23 @@ async function startServer() {
       res.status(401).json({ error: 'Credenciales inválidas.' });
       return;
     }
+    if (user) {
+      resolveTimedSuspensionIfExpired(user, db);
+    }
     if (user.status !== 'activo') {
-      res.status(403).json({ error: 'Esta cuenta se encuentra suspendida.' });
+      const reasonSuffix = user.suspensionReason ? ` Motivo: ${user.suspensionReason}` : '';
+      if (user.status === 'bloqueado') {
+        res.status(403).json({
+          error: `Esta cuenta se encuentra bloqueada permanentemente.${reasonSuffix}`,
+        });
+        return;
+      }
+      const untilSuffix = user.suspendedUntil
+        ? ` Hasta: ${new Date(user.suspendedUntil).toLocaleString()}.`
+        : '';
+      res.status(403).json({
+        error: `Esta cuenta se encuentra suspendida.${untilSuffix}${reasonSuffix}`,
+      });
       return;
     }
 
@@ -2217,6 +3926,14 @@ async function startServer() {
     }
 
     // Generalized optional Two-Factor Authentication for ALL user roles
+    const cookies = parseCookies(req.headers.cookie);
+    const currentDeviceId = (cookies[DEVICE_COOKIE_NAME] || '').trim();
+    const deviceName = parseDeviceSummary(String(req.headers['user-agent'] || ''));
+    const isUnrecognizedDevice =
+      !currentDeviceId ||
+      !Array.isArray(user.trustedDevices) ||
+      !user.trustedDevices.some((d) => d.fingerprint === currentDeviceId);
+
     const envTotpSecret =
       user.role === 'OWNER' ? (process.env.OWNER_TOTP_SECRET || '').trim() : '';
     const hasTwoFactor = Boolean(envTotpSecret || user.twoFactorEnabled);
@@ -2227,14 +3944,19 @@ async function startServer() {
         ? 'totp'
         : user.twoFactorMethod || 'totp';
       const challengeToken = signTwoFactorChallengeToken(user.id, method);
+      const newDevicePrefix = isUnrecognizedDevice
+        ? `Nuevo dispositivo detectado (${deviceName}). `
+        : '';
 
       if (method === 'totp') {
         res.json({
           requiresTwoFactor: true,
           method: 'totp',
+          isNewDevice: isUnrecognizedDevice,
+          deviceName,
           challengeToken,
           message:
-            'Ingresa el código de 6 dígitos de tu aplicación autenticadora o un código de recuperación.',
+            `${newDevicePrefix}Ingresa el código de 6 dígitos de tu aplicación autenticadora o un código de recuperación.`,
         });
         return;
       }
@@ -2248,21 +3970,27 @@ async function startServer() {
           channel: 'email',
           targetValue: user.email,
           emailSubject: 'Código de verificación en dos pasos · Sound Lab Beats',
-          emailTitle: 'Verificación de inicio de sesión',
+          emailTitle: isUnrecognizedDevice
+            ? 'Verificación desde un nuevo dispositivo'
+            : 'Verificación de inicio de sesión',
           emailParagraphs: [
-            'Se inició sesión con tu correo y contraseña en Sound Lab Beats.',
+            isUnrecognizedDevice
+              ? `Se intentó iniciar sesión desde un nuevo dispositivo (${deviceName}).`
+              : 'Se inició sesión con tu correo y contraseña en Sound Lab Beats.',
             'Ingresa este código de 6 dígitos para completar tu acceso (válido por 10 minutos):',
           ],
         });
         res.json({
           requiresTwoFactor: true,
           method: 'email',
+          isNewDevice: isUnrecognizedDevice,
+          deviceName,
           maskedTarget: maskEmailAddress(user.email),
           challengeToken,
           deliveryOk: sendRes.ok,
           resendAfterSec: sendRes.resendAfterSec || 60,
           message: sendRes.ok
-            ? `Enviamos un código de 6 dígitos a ${maskEmailAddress(user.email)}.`
+            ? `${newDevicePrefix}Enviamos un código de 6 dígitos a ${maskEmailAddress(user.email)}.`
             : `${sendRes.error} También puedes usar uno de tus códigos de recuperación de un solo uso.`,
         });
         return;
@@ -2282,12 +4010,14 @@ async function startServer() {
         res.json({
           requiresTwoFactor: true,
           method: 'sms',
+          isNewDevice: isUnrecognizedDevice,
+          deviceName,
           maskedTarget: maskPhoneNumber(user.phoneE164),
           challengeToken,
           deliveryOk: sendRes.ok,
           resendAfterSec: sendRes.resendAfterSec || 60,
           message: sendRes.ok
-            ? `Enviamos un código SMS a ${maskPhoneNumber(user.phoneE164)}.`
+            ? `${newDevicePrefix}Enviamos un código SMS a ${maskPhoneNumber(user.phoneE164)}.`
             : `${sendRes.error} También puedes usar uno de tus códigos de recuperación de un solo uso.`,
         });
         return;
@@ -2303,12 +4033,17 @@ async function startServer() {
         action: 'acceso_owner_exitoso',
         targetType: 'user',
         targetId: user.id,
-        summary: `Inicio de sesión verificado en cuenta OWNER (${user.email}).`,
+        summary: `Inicio de sesión verificado en cuenta OWNER (${user.email}) desde ${deviceName}.`,
       });
     }
-    saveDb(db);
 
-    const token = signSessionToken(user.id, user.role, user.tokenVersion ?? 1);
+    const session = createAndAttachUserSession(req, res, db, user, {
+      markTrusted: true,
+    });
+    if (session.isNewDevice) {
+      notifyNewDeviceLoginIfNeeded(db, user, session.deviceName, getClientIp(req));
+    }
+
     const rawVendor = db.vendors.find((v) => v.userId === user.id) || null;
     const pendingApplication =
       db.applications.find(
@@ -2316,7 +4051,7 @@ async function startServer() {
       ) || null;
 
     res.json({
-      token,
+      token: session.token,
       user: sanitizeUserResponse(user, db),
       vendor: sanitizeVendorResponse(rawVendor, db, user),
       pendingApplication,
@@ -2458,9 +4193,12 @@ async function startServer() {
       targetId: user.id,
       summary: `Inicio de sesión verificado con 2FA (${challenge.method}) para ${user.email}.`,
     });
-    saveDb(db);
-
-    const token = signSessionToken(user.id, user.role, user.tokenVersion ?? 1);
+    const session = createAndAttachUserSession(req, res, db, user, {
+      markTrusted: true,
+    });
+    if (session.isNewDevice) {
+      notifyNewDeviceLoginIfNeeded(db, user, session.deviceName, getClientIp(req));
+    }
     const rawVendor = db.vendors.find((v) => v.userId === user.id) || null;
     const pendingApplication =
       db.applications.find(
@@ -2468,7 +4206,7 @@ async function startServer() {
       ) || null;
 
     res.json({
-      token,
+      token: session.token,
       user: sanitizeUserResponse(user, db),
       vendor: sanitizeVendorResponse(rawVendor, db, user),
       pendingApplication,
@@ -2479,8 +4217,17 @@ async function startServer() {
     if (req.authToken) {
       revokeSessionToken(req.authToken);
     }
+    const db = getDb();
+    const user = req.authUser
+      ? db.users.find((u) => u.id === req.authUser?.id)
+      : undefined;
+    let changed = false;
+    if (user && req.authSessionId && Array.isArray(user.sessions)) {
+      const before = user.sessions.length;
+      user.sessions = user.sessions.filter((s) => s.id !== req.authSessionId);
+      if (user.sessions.length !== before) changed = true;
+    }
     if (req.authUser?.role === 'OWNER') {
-      const db = getDb();
       appendAuditLog(db, {
         actorId: req.authUser.id,
         actorRole: 'OWNER',
@@ -2489,8 +4236,12 @@ async function startServer() {
         targetId: req.authUser.id,
         summary: `Sesión cerrada y revocada para OWNER (${req.authUser.email}).`,
       });
+      changed = true;
+    }
+    if (changed) {
       saveDb(db);
     }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -2538,13 +4289,14 @@ async function startServer() {
       targetId: ownerUser.id,
       summary: `Contraseña inicial OWNER configurada para ${ownerUser.email}.`,
     });
-    saveDb(db);
-
-    const token = signSessionToken(ownerUser.id, ownerUser.role, ownerUser.tokenVersion ?? 1);
+    const session = createAndAttachUserSession(req, res, db, ownerUser, {
+      markTrusted: true,
+      resetAllSessions: true,
+    });
     const rawVendor = db.vendors.find((v) => v.userId === ownerUser.id) || null;
 
     res.json({
-      token,
+      token: session.token,
       user: sanitizeUserResponse(ownerUser, db),
       vendor: sanitizeVendorResponse(rawVendor, db, ownerUser),
       pendingApplication: null,
@@ -2703,11 +4455,12 @@ async function startServer() {
         targetId: owner.id,
         summary: 'Contraseña OWNER actualizada y sesiones anteriores invalidadas.',
       });
-      saveDb(db);
-
-      const newToken = signSessionToken(owner.id, owner.role, owner.tokenVersion);
+      const session = createAndAttachUserSession(req, res, db, owner, {
+        markTrusted: true,
+        resetAllSessions: true,
+      });
       res.json({
-        token: newToken,
+        token: session.token,
         user: sanitizeUserResponse(owner, db),
       });
     }
@@ -3124,6 +4877,7 @@ async function startServer() {
     user.passwordResetExpiresAt = null;
     if (revokeAllSessions) {
       user.tokenVersion = (user.tokenVersion ?? 1) + 1;
+      user.sessions = [];
     }
 
     appendAuditLog(db, {
@@ -3395,6 +5149,7 @@ async function startServer() {
     user.recoveryCodeHash = null;
     user.recoveryExpiresAt = null;
     user.tokenVersion = (user.tokenVersion ?? 1) + 1;
+    user.sessions = [];
     appendAuditLog(db, {
       actorId: user.id,
       actorRole: user.role,
@@ -3434,6 +5189,13 @@ async function startServer() {
         res.status(404).json({ error: 'Usuario no encontrado.' });
         return;
       }
+      const sessions = (user.sessions || [])
+        .map((s) => ({
+          ...s,
+          current: Boolean(req.authSessionId && s.id === req.authSessionId),
+        }))
+        .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
+
       res.json({
         user: sanitizeUserResponse(user, db),
         capabilities: {
@@ -3442,6 +5204,7 @@ async function startServer() {
           smsProvider: 'twilio',
         },
         recoveryCodesRemaining: (user.twoFactorRecoveryHashes || []).length,
+        sessions,
       });
     }
   );
@@ -3868,10 +5631,13 @@ async function startServer() {
         userForPreferences: user,
       });
 
-      const freshToken = signSessionToken(user.id, user.role, user.tokenVersion ?? 1);
+      const session = createAndAttachUserSession(req, res, db, user, {
+        markTrusted: true,
+        resetAllSessions: revokeAllSessions,
+      });
       res.json({
         ok: true,
-        token: freshToken,
+        token: session.token,
         user: sanitizeUserResponse(user, db),
         message: 'Contraseña actualizada correctamente.',
       });
@@ -3913,14 +5679,68 @@ async function startServer() {
         targetId: user.id,
         summary: `Cierre de todas las sesiones activas solicitado para ${user.email}.`,
       });
-      saveDb(db);
 
-      const newToken = signSessionToken(user.id, user.role, user.tokenVersion);
+      const session = createAndAttachUserSession(req, res, db, user, {
+        markTrusted: true,
+        resetAllSessions: true,
+      });
       res.json({
         ok: true,
-        token: newToken,
+        token: session.token,
         user: sanitizeUserResponse(user, db),
+        sessions: (user.sessions || []).map((s) => ({
+          ...s,
+          current: s.id === session.sessionId,
+        })),
         message: 'Se cerraron todas las demás sesiones activas en otros dispositivos.',
+      });
+    }
+  );
+
+  app.delete(
+    '/api/account/security/sessions/:sessionId',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const user = db.users.find((u) => u.id === req.authUser?.id);
+      if (!user) {
+        res.status(404).json({ error: 'Usuario no encontrado.' });
+        return;
+      }
+      const targetId = String(req.params.sessionId || '').trim();
+      if (!targetId) {
+        res.status(400).json({ error: 'Identificador de sesión requerido.' });
+        return;
+      }
+      if (req.authSessionId && targetId === req.authSessionId) {
+        res.status(400).json({
+          error: 'No puedes revocar tu sesión actual desde esta lista; usa "Cerrar sesión" si deseas salir.',
+        });
+        return;
+      }
+      const list = Array.isArray(user.sessions) ? user.sessions : [];
+      const found = list.find((s) => s.id === targetId);
+      if (!found) {
+        res.status(404).json({ error: 'Sesión no encontrada o ya cerrada.' });
+        return;
+      }
+      user.sessions = list.filter((s) => s.id !== targetId);
+      appendAuditLog(db, {
+        actorId: user.id,
+        actorRole: user.role,
+        action: 'cerrar_sesion_dispositivo',
+        targetType: 'user',
+        targetId: user.id,
+        summary: `Sesión revocada en dispositivo "${found.deviceName}" (${found.ip}) para ${user.email}.`,
+      });
+      saveDb(db);
+      res.json({
+        ok: true,
+        sessions: user.sessions.map((s) => ({
+          ...s,
+          current: Boolean(req.authSessionId && s.id === req.authSessionId),
+        })),
+        message: `Sesión cerrada en ${found.deviceName}.`,
       });
     }
   );
@@ -4302,6 +6122,12 @@ async function startServer() {
     if (typeof body.artistAlias === 'string' && body.artistAlias.trim()) {
       user.artistAlias = body.artistAlias.trim().slice(0, 80);
     }
+    if (body.accountProfileType === 'comprador' || body.accountProfileType === 'artista') {
+      user.accountProfileType = body.accountProfileType;
+    }
+    if (typeof body.bio === 'string') {
+      user.bio = body.bio.trim().slice(0, 600);
+    }
     if (typeof body.country === 'string' && body.country.trim()) {
       user.country = body.country.trim().slice(0, 60);
     }
@@ -4315,6 +6141,10 @@ async function startServer() {
       const sanitized = sanitizeImageInput(body.avatarUrl);
       if (sanitized) user.avatarUrl = sanitized;
     }
+    if (typeof body.coverUrl === 'string') {
+      const sanitizedCover = sanitizeImageInput(body.coverUrl);
+      if (sanitizedCover) user.coverUrl = sanitizedCover;
+    }
     if (body.preferredLanguage !== undefined) {
       user.preferredLanguage = parseLanguage(body.preferredLanguage, 'es');
     }
@@ -4322,7 +6152,7 @@ async function startServer() {
       user.preferredCurrency = parseCurrency(body.preferredCurrency, 'COP');
     }
     saveDb(db);
-    res.json({ user: sanitizeUserResponse(user) });
+    res.json({ user: sanitizeUserResponse(user, db) });
   });
 
   app.put(
@@ -5141,6 +6971,10 @@ async function startServer() {
     requireApprovedVendor,
     (req: AuthenticatedRequest, res: Response) => {
       const db = getDb();
+      if (isFeatureRestricted(req.authUser, 'vender_productos')) {
+        res.status(403).json({ error: getFeatureRestrictionMessage('vender_productos') });
+        return;
+      }
       const vendor = db.vendors.find((v) => v.userId === req.authUser?.id);
       if (!vendor) {
         res.status(404).json({ error: 'Perfil de vendedor no encontrado.' });
@@ -5166,10 +7000,13 @@ async function startServer() {
           typeof body.coverUrl === 'string' ? body.coverUrl : undefined
         ) || '/src/assets/images/cover_beat_urban_1795971679007.jpg';
 
-      const audioDemoUrl =
-        sanitizeAudioDataUrl(
-          typeof body.audioDemoDataUrl === 'string' ? body.audioDemoDataUrl : undefined
-        ) || undefined;
+      const rawAudioInput =
+        typeof body.audioDemoUrl === 'string'
+          ? body.audioDemoUrl
+          : typeof body.audioDemoDataUrl === 'string'
+          ? body.audioDemoDataUrl
+          : undefined;
+      const audioDemoUrl = sanitizeAudioDataUrl(rawAudioInput) || undefined;
 
       const productId = `prod-${Date.now()}`;
       let hasDigitalFile = false;
@@ -5275,6 +7112,10 @@ async function startServer() {
     requireApprovedVendor,
     (req: AuthenticatedRequest, res: Response) => {
       const db = getDb();
+      if (isFeatureRestricted(req.authUser, 'vender_productos')) {
+        res.status(403).json({ error: getFeatureRestrictionMessage('vender_productos') });
+        return;
+      }
       const vendor = db.vendors.find((v) => v.userId === req.authUser?.id);
       const product = db.products.find((p) => p.id === req.params.id);
       if (!product) {
@@ -5323,10 +7164,23 @@ async function startServer() {
         typeof body.coverUrl === 'string' ? body.coverUrl : undefined
       );
       if (coverUrl) product.coverUrl = coverUrl;
-      const audioDemo = sanitizeAudioDataUrl(
-        typeof body.audioDemoDataUrl === 'string' ? body.audioDemoDataUrl : undefined
-      );
-      if (audioDemo) product.audioDemoUrl = audioDemo;
+      const rawAudioEditInput =
+        typeof body.audioDemoUrl === 'string'
+          ? body.audioDemoUrl
+          : typeof body.audioDemoDataUrl === 'string'
+          ? body.audioDemoDataUrl
+          : undefined;
+      const audioDemo = sanitizeAudioDataUrl(rawAudioEditInput);
+      if (audioDemo) {
+        const previousAudio = product.audioDemoUrl;
+        product.audioDemoUrl = audioDemo;
+        if (previousAudio && previousAudio !== audioDemo) {
+          tryDeleteStoredFeedMediaIfUnused(previousAudio, db);
+        }
+      }
+      if (typeof body.durationLabel === 'string' && body.durationLabel.trim()) {
+        product.durationLabel = body.durationLabel.trim().slice(0, 40);
+      }
 
       saveDb(db);
       res.json({ product });
@@ -5353,6 +7207,8 @@ async function startServer() {
       }
 
       db.products = db.products.filter((p) => p.id !== product.id);
+      tryDeleteStoredFeedMediaIfUnused(product.audioDemoUrl, db);
+      tryDeleteStoredFeedMediaIfUnused(product.coverUrl, db);
       saveDb(db);
       res.json({ ok: true });
     }
@@ -5661,6 +7517,10 @@ async function startServer() {
     requireApprovedVendor,
     async (req: AuthenticatedRequest, res: Response) => {
       const db = getDb();
+      if (isFeatureRestricted(req.authUser, 'retirar_fondos')) {
+        res.status(403).json({ error: getFeatureRestrictionMessage('retirar_fondos') });
+        return;
+      }
       const vendor = db.vendors.find((v) => v.userId === req.authUser?.id);
       if (!vendor) {
         res.status(404).json({ error: 'Vendedor no encontrado.' });
@@ -5791,15 +7651,15 @@ async function startServer() {
         companyContacts: db.companyContacts,
         ownerProfile: db.ownerProfile,
         sellerPlans: db.sellerPlans,
-        paymentProviders: getPaymentProvidersStatus(),
-        paymentMode: getPaymentMode(),
-        paymentTransactions: db.paymentTransactions,
-        planPurchases: db.planPurchases,
+        paymentProviders: getPaymentProvidersStatus(db),
+        paymentMode: getPaymentMode(db),
+        paymentTransactions: isOwner ? db.paymentTransactions : [],
+        planPurchases: isOwner ? db.planPurchases : [],
         ownerWallet: isOwner ? computeOwnerWalletSummary(db) : undefined,
-        smtpStatus: getSmtpStatus(),
-        smsStatus: getSmsStatus(),
-        emailLogs: db.emailLogs,
-        auditLogs: db.auditLogs,
+        smtpStatus: isOwner ? getSmtpStatus(db) : undefined,
+        smsStatus: isOwner ? getSmsStatus(db) : undefined,
+        emailLogs: isOwner ? db.emailLogs : [],
+        auditLogs: isOwner ? db.auditLogs : [],
         categories: db.categories,
         genres: db.genres,
         vendors: db.vendors.map((v) => {
@@ -5808,13 +7668,21 @@ async function startServer() {
         }),
         applications: db.applications,
         products: db.products,
-        users: db.users.map((u) => sanitizeUserResponse(u, db)),
+        users: db.users.map((u) => {
+          resolveTimedSuspensionIfExpired(u, db);
+          return sanitizeUserResponse(u, db);
+        }),
         orders: db.orders,
         withdrawals: db.withdrawals,
         supportReports: db.supportReports,
         feedReports: db.feedReports || [],
         feedPostsCount: (db.feedPosts || []).length,
         accountRecoveryRequests: db.accountRecoveryRequests || [],
+        userReports: (db.userReports || []).filter(
+          (r) => r.reportedUserId !== 'usr-owner' && r.reportedRole !== 'OWNER'
+        ),
+        userSanctions: db.userSanctions || [],
+        deletedAccountsArchiveCount: (db.deletedAccountsArchive || []).length,
       });
     }
   );
@@ -6126,7 +7994,7 @@ async function startServer() {
 
   app.put(
     '/api/admin/owner-profile',
-    requireOwnerOrAdmin,
+    requireOwnerOnly,
     (req: AuthenticatedRequest, res: Response) => {
       const db = getDb();
       const body = (req.body || {}) as Record<string, unknown>;
@@ -6266,7 +8134,12 @@ async function startServer() {
     requireOwnerOrAdmin,
     (req: AuthenticatedRequest, res: Response) => {
       const db = getDb();
+      const removed = db.products.find((p) => p.id === req.params.id);
       db.products = db.products.filter((p) => p.id !== req.params.id);
+      if (removed) {
+        tryDeleteStoredFeedMediaIfUnused(removed.audioDemoUrl, db);
+        tryDeleteStoredFeedMediaIfUnused(removed.coverUrl, db);
+      }
       saveDb(db);
       res.json({ ok: true });
     }
@@ -6408,6 +8281,7 @@ async function startServer() {
       const tier = body.manualBadgeTier;
       const validTiers: ManualBadgeTier[] = [
         'owner',
+        'ruby',
         'collaborator',
         'enterprise',
         'pro',
@@ -6433,6 +8307,15 @@ async function startServer() {
       }
 
       user.manualBadgeTier = tier as ManualBadgeTier;
+
+      // Special rule: assigning 'ruby' badge automatically promotes user to 'admin' role & grants Panel de Administrador access
+      if (tier === 'ruby') {
+        user.role = 'admin';
+      } else if (user.role === 'admin' && tier !== 'ruby') {
+        const linkedVendor = db.vendors.find((v) => v.userId === user.id);
+        user.role = linkedVendor?.status === 'aprobado' ? 'vendedor' : 'comprador';
+      }
+
       const vendor = db.vendors.find((v) => v.userId === user.id);
       if (vendor) {
         vendor.manualBadgeTier = tier as ManualBadgeTier;
@@ -6449,6 +8332,8 @@ async function startServer() {
           ? `restaurado automático según plan real (${privs.paidPlanTier})`
           : tier === 'none'
           ? `insignia desactivada manualmente (plan real ${privs.paidPlanTier})`
+          : tier === 'ruby'
+          ? 'RUBÍ (Básico + Pro + Enterprise con 0% comisión + Panel Administrativo sin funciones OWNER)'
           : tier === 'collaborator'
           ? `Colaborador de Sound Lab Beats (Esmeralda · desbloquea ${privs.unlockedTiers.join(', ')})`
           : `${tier} (desbloquea ${privs.unlockedTiers.join(', ')})`;
@@ -7201,6 +9086,649 @@ async function startServer() {
     }
   );
 
+  // ==========================================
+  // EXCLUSIVE OWNER INTEGRATIONS & SERVICES API
+  // ==========================================
+
+  app.get(
+    '/api/owner/integrations',
+    requireOwnerOnly,
+    (_req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const baseUrl = getAppBaseUrl();
+      const backups = listDatabaseBackups();
+      const audit = runDataProtectionAudit(db);
+      res.json({
+        integrations: getMaskedIntegrations(db),
+        webhooks: {
+          wompi: `${baseUrl}/api/webhooks/wompi`,
+          stripe: `${baseUrl}/api/webhooks/stripe`,
+          paypal: `${baseUrl}/api/webhooks/paypal`,
+        },
+        logs: db.integrationLogs || [],
+        backups,
+        protectionStatus: {
+          databasePath: 'data/soundlab-store.json',
+          backupsCount: backups.length,
+          permanentProtectionActive: true,
+          lastAutoBackupAt: backups.find((b) => b.isAutomatic)?.createdAt,
+          lastVerifiedAudit: audit,
+        },
+      });
+    }
+  );
+
+  app.put(
+    '/api/owner/integrations/:service',
+    requireOwnerOnly,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      if (!db.integrations) {
+        db.integrations = {
+          email: {
+            active: false,
+            host: '',
+            port: 587,
+            secure: false,
+            user: '',
+            fromEmail: '',
+            fromName: 'Sound Lab Beats',
+          },
+          sms: {
+            active: false,
+            provider: 'twilio',
+            accountSid: '',
+            fromNumber: '',
+          },
+          wompi: {
+            active: false,
+            mode: 'test',
+            publicKey: '',
+          },
+          stripe: {
+            active: false,
+            mode: 'test',
+            publishableKey: '',
+          },
+          paypal: {
+            active: false,
+            mode: 'sandbox',
+            clientId: '',
+          },
+        };
+      }
+
+      const service = req.params.service as IntegrationServiceId;
+      const body = (req.body || {}) as Record<string, unknown>;
+      let credentialsChanged = false;
+
+      if (service === 'email') {
+        const cur = db.integrations.email;
+        if (typeof body.host === 'string' && body.host.trim() !== (cur.host || '')) {
+          cur.host = body.host.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.port === 'number' && body.port !== cur.port) {
+          cur.port = body.port;
+          credentialsChanged = true;
+        }
+        if (typeof body.secure === 'boolean' && body.secure !== cur.secure) {
+          cur.secure = body.secure;
+          credentialsChanged = true;
+        }
+        if (typeof body.user === 'string' && body.user.trim() !== (cur.user || '')) {
+          cur.user = body.user.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.pass === 'string' && body.pass.trim()) {
+          cur.passEncrypted = encryptSecret(body.pass.trim());
+          credentialsChanged = true;
+        }
+        if (typeof body.fromEmail === 'string' && body.fromEmail.trim() !== (cur.fromEmail || '')) {
+          cur.fromEmail = body.fromEmail.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.fromName === 'string') cur.fromName = body.fromName.trim();
+        if (credentialsChanged) {
+          cur.lastTestStatus = 'pending';
+          cur.lastTestedAt = undefined;
+          cur.lastTestMessage = undefined;
+          cur.active = false;
+        }
+        if (typeof body.active === 'boolean') {
+          if (body.active) {
+            const eff = getEffectiveSmtpConfig(db);
+            if (!eff.isConfigured || cur.lastTestStatus !== 'success') {
+              cur.active = false;
+              saveDb(db);
+              res.status(400).json({
+                error:
+                  'Credenciales guardadas, pero para activar SMTP primero debes probar la conexión y obtener un resultado exitoso.',
+                integrations: getMaskedIntegrations(db),
+              });
+              return;
+            }
+            cur.active = true;
+          } else {
+            cur.active = false;
+          }
+        }
+      } else if (service === 'sms') {
+        const cur = db.integrations.sms;
+        if (typeof body.accountSid === 'string' && body.accountSid.trim() !== (cur.accountSid || '')) {
+          cur.accountSid = body.accountSid.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.authToken === 'string' && body.authToken.trim()) {
+          cur.authTokenEncrypted = encryptSecret(body.authToken.trim());
+          credentialsChanged = true;
+        }
+        if (typeof body.fromNumber === 'string' && body.fromNumber.trim() !== (cur.fromNumber || '')) {
+          cur.fromNumber = body.fromNumber.trim();
+          credentialsChanged = true;
+        }
+        if (credentialsChanged) {
+          cur.lastTestStatus = 'pending';
+          cur.lastTestedAt = undefined;
+          cur.lastTestMessage = undefined;
+          cur.active = false;
+        }
+        if (typeof body.active === 'boolean') {
+          if (body.active) {
+            const eff = getEffectiveSmsConfig(db);
+            if (!eff.isConfigured || cur.lastTestStatus !== 'success') {
+              cur.active = false;
+              saveDb(db);
+              res.status(400).json({
+                error:
+                  'Credenciales guardadas, pero para activar Twilio SMS primero debes probar la conexión y obtener un resultado exitoso.',
+                integrations: getMaskedIntegrations(db),
+              });
+              return;
+            }
+            cur.active = true;
+          } else {
+            cur.active = false;
+          }
+        }
+      } else if (service === 'wompi') {
+        const cur = db.integrations.wompi;
+        if ((body.mode === 'live' || body.mode === 'test') && body.mode !== cur.mode) {
+          cur.mode = body.mode;
+          credentialsChanged = true;
+        }
+        if (typeof body.publicKey === 'string' && body.publicKey.trim() !== (cur.publicKey || '')) {
+          cur.publicKey = body.publicKey.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.privateKey === 'string' && body.privateKey.trim()) {
+          cur.privateKeyEncrypted = encryptSecret(body.privateKey.trim());
+          credentialsChanged = true;
+        }
+        if (typeof body.integritySecret === 'string' && body.integritySecret.trim()) {
+          cur.integritySecretEncrypted = encryptSecret(body.integritySecret.trim());
+          credentialsChanged = true;
+        }
+        if (typeof body.eventsSecret === 'string' && body.eventsSecret.trim()) {
+          cur.eventsSecretEncrypted = encryptSecret(body.eventsSecret.trim());
+          credentialsChanged = true;
+        }
+        if (credentialsChanged) {
+          cur.lastTestStatus = 'pending';
+          cur.lastTestedAt = undefined;
+          cur.lastTestMessage = undefined;
+          cur.active = false;
+        }
+        if (typeof body.active === 'boolean') {
+          if (body.active) {
+            const eff = getEffectiveWompiConfig(db);
+            if (!eff.isConfigured || cur.lastTestStatus !== 'success') {
+              cur.active = false;
+              saveDb(db);
+              res.status(400).json({
+                error:
+                  'Credenciales guardadas, pero para activar Wompi primero debes probar la conexión y obtener un resultado exitoso.',
+                integrations: getMaskedIntegrations(db),
+              });
+              return;
+            }
+            cur.active = true;
+          } else {
+            cur.active = false;
+          }
+        }
+      } else if (service === 'stripe') {
+        const cur = db.integrations.stripe;
+        if ((body.mode === 'live' || body.mode === 'test') && body.mode !== cur.mode) {
+          cur.mode = body.mode;
+          credentialsChanged = true;
+        }
+        if (typeof body.publishableKey === 'string' && body.publishableKey.trim() !== (cur.publishableKey || '')) {
+          cur.publishableKey = body.publishableKey.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.secretKey === 'string' && body.secretKey.trim()) {
+          cur.secretKeyEncrypted = encryptSecret(body.secretKey.trim());
+          credentialsChanged = true;
+        }
+        if (typeof body.webhookSecret === 'string' && body.webhookSecret.trim()) {
+          cur.webhookSecretEncrypted = encryptSecret(body.webhookSecret.trim());
+          credentialsChanged = true;
+        }
+        if (credentialsChanged) {
+          cur.lastTestStatus = 'pending';
+          cur.lastTestedAt = undefined;
+          cur.lastTestMessage = undefined;
+          cur.active = false;
+        }
+        if (typeof body.active === 'boolean') {
+          if (body.active) {
+            const eff = getEffectiveStripeConfig(db);
+            if (!eff.isConfigured || cur.lastTestStatus !== 'success') {
+              cur.active = false;
+              saveDb(db);
+              res.status(400).json({
+                error:
+                  'Credenciales guardadas, pero para activar Stripe primero debes probar la conexión y obtener un resultado exitoso.',
+                integrations: getMaskedIntegrations(db),
+              });
+              return;
+            }
+            cur.active = true;
+          } else {
+            cur.active = false;
+          }
+        }
+      } else if (service === 'paypal') {
+        const cur = db.integrations.paypal;
+        if ((body.mode === 'live' || body.mode === 'sandbox') && body.mode !== cur.mode) {
+          cur.mode = body.mode;
+          credentialsChanged = true;
+        }
+        if (typeof body.clientId === 'string' && body.clientId.trim() !== (cur.clientId || '')) {
+          cur.clientId = body.clientId.trim();
+          credentialsChanged = true;
+        }
+        if (typeof body.clientSecret === 'string' && body.clientSecret.trim()) {
+          cur.clientSecretEncrypted = encryptSecret(body.clientSecret.trim());
+          credentialsChanged = true;
+        }
+        if (typeof body.webhookId === 'string') cur.webhookId = body.webhookId.trim();
+        if (credentialsChanged) {
+          cur.lastTestStatus = 'pending';
+          cur.lastTestedAt = undefined;
+          cur.lastTestMessage = undefined;
+          cur.active = false;
+        }
+        if (typeof body.active === 'boolean') {
+          if (body.active) {
+            const eff = getEffectivePayPalConfig(db);
+            if (!eff.isConfigured || cur.lastTestStatus !== 'success') {
+              cur.active = false;
+              saveDb(db);
+              res.status(400).json({
+                error:
+                  'Credenciales guardadas, pero para activar PayPal primero debes probar la conexión y obtener un resultado exitoso.',
+                integrations: getMaskedIntegrations(db),
+              });
+              return;
+            }
+            cur.active = true;
+          } else {
+            cur.active = false;
+          }
+        }
+      } else {
+        res.status(400).json({ error: 'Servicio de integración no reconocido.' });
+        return;
+      }
+
+      db.integrations.updatedAt = new Date().toISOString();
+      appendIntegrationLog(db, {
+        service,
+        action: 'config_update',
+        status: 'success',
+        message: `Configuración actualizada para ${service}.`,
+        actorUserId: req.authUser?.id,
+        actorIp: req.ip,
+      });
+
+      appendAuditLog(db, {
+        actorId: req.authUser?.id || 'OWNER',
+        actorRole: 'OWNER',
+        action: `configurar_integracion_${service}`,
+        targetType: 'integration',
+        targetId: service,
+        summary: `Actualizada configuración del servicio ${service}.`,
+      });
+
+      saveDb(db);
+      res.json({
+        ok: true,
+        integrations: getMaskedIntegrations(db),
+        paymentProviders: getPaymentProvidersStatus(db),
+      });
+    }
+  );
+
+  app.post(
+    '/api/owner/integrations/:service/toggle',
+    requireOwnerOnly,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      if (!db.integrations) {
+        res.status(400).json({ error: 'Integraciones no inicializadas.' });
+        return;
+      }
+      const service = req.params.service as IntegrationServiceId;
+      const body = (req.body || {}) as Record<string, unknown>;
+
+      if (!['email', 'sms', 'wompi', 'stripe', 'paypal'].includes(service)) {
+        res.status(400).json({ error: 'Servicio inválido.' });
+        return;
+      }
+
+      const rawCfg = db.integrations[service];
+      const targetStatus =
+        typeof body.active === 'boolean' ? body.active : !rawCfg.active;
+
+      if (targetStatus) {
+        // Activation strictly requires valid credentials AND passing real connection test
+        let effConfigured = false;
+        let testRunner: (() => Promise<{ ok: boolean; message: string; details?: Record<string, unknown> }>) | null = null;
+
+        if (service === 'email') {
+          const eff = getEffectiveSmtpConfig(db);
+          effConfigured = eff.isConfigured;
+          testRunner = () => testEmailConnection(eff);
+        } else if (service === 'sms') {
+          const eff = getEffectiveSmsConfig(db);
+          effConfigured = eff.isConfigured;
+          testRunner = () => testSmsConnection(eff);
+        } else if (service === 'wompi') {
+          const eff = getEffectiveWompiConfig(db);
+          effConfigured = eff.isConfigured;
+          testRunner = () => testWompiConnection(eff);
+        } else if (service === 'stripe') {
+          const eff = getEffectiveStripeConfig(db);
+          effConfigured = eff.isConfigured;
+          testRunner = () => testStripeConnection(eff);
+        } else if (service === 'paypal') {
+          const eff = getEffectivePayPalConfig(db);
+          effConfigured = eff.isConfigured;
+          testRunner = () => testPayPalConnection(eff);
+        }
+
+        if (!effConfigured) {
+          rawCfg.active = false;
+          saveDb(db);
+          res.status(400).json({
+            error: `No es posible activar ${service.toUpperCase()}: faltan credenciales obligatorias configuradas.`,
+            integrations: getMaskedIntegrations(db),
+          });
+          return;
+        }
+
+        if (rawCfg.lastTestStatus !== 'success' && testRunner) {
+          const check = await testRunner();
+          rawCfg.lastTestedAt = new Date().toISOString();
+          rawCfg.lastTestStatus = check.ok ? 'success' : 'error';
+          rawCfg.lastTestMessage = check.message;
+          appendIntegrationLog(db, {
+            service,
+            action: 'test_connection',
+            status: check.ok ? 'success' : 'error',
+            message: check.message,
+            actorUserId: req.authUser?.id,
+            actorIp: req.ip,
+            details: check.details,
+          });
+          if (!check.ok) {
+            rawCfg.active = false;
+            saveDb(db);
+            res.status(400).json({
+              error: `No se puede activar ${service.toUpperCase()} porque falló la verificación real: ${check.message}`,
+              integrations: getMaskedIntegrations(db),
+            });
+            return;
+          }
+        }
+      }
+
+      rawCfg.active = targetStatus;
+      const newStatus = rawCfg.active;
+
+      db.integrations.updatedAt = new Date().toISOString();
+      appendIntegrationLog(db, {
+        service,
+        action: 'toggle_status',
+        status: 'info',
+        message: `Servicio ${service} ${newStatus ? 'activado' : 'desactivado'}.`,
+        actorUserId: req.authUser?.id,
+      });
+
+      appendAuditLog(db, {
+        actorId: req.authUser?.id || 'OWNER',
+        actorRole: 'OWNER',
+        action: `toggle_integracion_${service}`,
+        targetType: 'integration',
+        targetId: service,
+        summary: `Servicio ${service} marcado como ${newStatus ? 'ACTIVO' : 'INACTIVO'}.`,
+      });
+
+      saveDb(db);
+      res.json({
+        ok: true,
+        service,
+        active: newStatus,
+        integrations: getMaskedIntegrations(db),
+        paymentProviders: getPaymentProvidersStatus(db),
+      });
+    }
+  );
+
+  app.post(
+    '/api/owner/integrations/:service/test',
+    requireOwnerOnly,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const service = req.params.service as IntegrationServiceId;
+      const body = (req.body || {}) as Record<string, unknown>;
+
+      let testResult: { ok: boolean; message: string; details?: Record<string, unknown> } = {
+        ok: false,
+        message: 'No implementado',
+      };
+
+      try {
+        if (service === 'email') {
+          const eff = getEffectiveSmtpConfig(db);
+          const host = (body.host as string) || eff.host;
+          const port = Number(body.port) || eff.port;
+          const secure = typeof body.secure === 'boolean' ? body.secure : eff.secure;
+          const user = (body.user as string) || eff.user;
+          const pass = (body.pass as string) || eff.pass;
+          const fromEmail = (body.fromEmail as string) || eff.fromEmail;
+
+          testResult = await testEmailConnection({ host, port, secure, user, pass, fromEmail });
+          if (db.integrations?.email) {
+            db.integrations.email.lastTestedAt = new Date().toISOString();
+            db.integrations.email.lastTestStatus = testResult.ok ? 'success' : 'error';
+            db.integrations.email.lastTestMessage = testResult.message;
+          }
+        } else if (service === 'sms') {
+          const eff = getEffectiveSmsConfig(db);
+          const accountSid = (body.accountSid as string) || eff.accountSid;
+          const authToken = (body.authToken as string) || eff.authToken;
+          const fromNumber = (body.fromNumber as string) || eff.fromNumber;
+
+          testResult = await testSmsConnection({ accountSid, authToken, fromNumber });
+          if (db.integrations?.sms) {
+            db.integrations.sms.lastTestedAt = new Date().toISOString();
+            db.integrations.sms.lastTestStatus = testResult.ok ? 'success' : 'error';
+            db.integrations.sms.lastTestMessage = testResult.message;
+          }
+        } else if (service === 'wompi') {
+          const eff = getEffectiveWompiConfig(db);
+          const mode = (body.mode as 'test' | 'live') || eff.mode;
+          const publicKey = (body.publicKey as string) || eff.publicKey;
+          const privateKey = (body.privateKey as string) || eff.privateKey;
+
+          testResult = await testWompiConnection({ mode, publicKey, privateKey });
+          if (db.integrations?.wompi) {
+            db.integrations.wompi.lastTestedAt = new Date().toISOString();
+            db.integrations.wompi.lastTestStatus = testResult.ok ? 'success' : 'error';
+            db.integrations.wompi.lastTestMessage = testResult.message;
+          }
+        } else if (service === 'stripe') {
+          const eff = getEffectiveStripeConfig(db);
+          const secretKey = (body.secretKey as string) || eff.secretKey;
+
+          testResult = await testStripeConnection({ secretKey });
+          if (db.integrations?.stripe) {
+            db.integrations.stripe.lastTestedAt = new Date().toISOString();
+            db.integrations.stripe.lastTestStatus = testResult.ok ? 'success' : 'error';
+            db.integrations.stripe.lastTestMessage = testResult.message;
+          }
+        } else if (service === 'paypal') {
+          const eff = getEffectivePayPalConfig(db);
+          const mode = (body.mode as 'sandbox' | 'live') || eff.mode;
+          const clientId = (body.clientId as string) || eff.clientId;
+          const clientSecret = (body.clientSecret as string) || eff.clientSecret;
+
+          testResult = await testPayPalConnection({ mode, clientId, clientSecret });
+          if (db.integrations?.paypal) {
+            db.integrations.paypal.lastTestedAt = new Date().toISOString();
+            db.integrations.paypal.lastTestStatus = testResult.ok ? 'success' : 'error';
+            db.integrations.paypal.lastTestMessage = testResult.message;
+          }
+        } else {
+          res.status(400).json({ error: 'Servicio de integración inválido.' });
+          return;
+        }
+
+        appendIntegrationLog(db, {
+          service,
+          action: 'test_connection',
+          status: testResult.ok ? 'success' : 'error',
+          message: testResult.message,
+          actorUserId: req.authUser?.id,
+          actorIp: req.ip,
+          details: testResult.details,
+        });
+
+        saveDb(db);
+        res.json({
+          ok: testResult.ok,
+          message: testResult.message,
+          details: testResult.details,
+          integrations: getMaskedIntegrations(db),
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(500).json({ ok: false, error: msg });
+      }
+    }
+  );
+
+  app.get(
+    '/api/owner/backups',
+    requireOwnerOnly,
+    (_req: AuthenticatedRequest, res: Response) => {
+      res.json({ backups: listDatabaseBackups() });
+    }
+  );
+
+  app.post(
+    '/api/owner/backups/create',
+    requireOwnerOnly,
+    (_req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const backup = createDatabaseBackup(db, 'manual');
+      saveDb(db);
+      res.json({ backup, backups: listDatabaseBackups(), audit: runDataProtectionAudit(db) });
+    }
+  );
+
+  app.get(
+    '/api/owner/data-protection/verify',
+    requireOwnerOnly,
+    (_req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const audit = runDataProtectionAudit(db);
+      res.json({ audit, backups: listDatabaseBackups() });
+    }
+  );
+
+  app.post(
+    '/api/owner/backups/verify',
+    requireOwnerOnly,
+    (req: AuthenticatedRequest, res: Response) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+      if (!fileName) {
+        res.status(400).json({ error: 'Debes indicar el nombre del archivo de respaldo.' });
+        return;
+      }
+      const verification = verifyBackupFile(fileName);
+      const db = getDb();
+      appendIntegrationLog(db, {
+        service: 'database',
+        action: 'backup_verified',
+        status: verification.ok ? 'success' : 'error',
+        actorUserId: req.authUser?.id,
+        message: verification.ok
+          ? `Copia ${verification.fileName} verificada correctamente (SHA-256: ${verification.sha256.slice(0, 16)}...).`
+          : `Fallo al verificar copia ${fileName}: ${verification.errors.join(' ')}`,
+      });
+      saveDb(db, { skipAutoBackup: true });
+      res.json({ verification });
+    }
+  );
+
+  app.post(
+    '/api/owner/backups/restore',
+    requireOwnerOnly,
+    (req: AuthenticatedRequest, res: Response) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+      const confirmationText =
+        typeof body.confirmationText === 'string' ? body.confirmationText.trim() : '';
+
+      if (!fileName) {
+        res.status(400).json({ error: 'Debes seleccionar una copia de seguridad válida.' });
+        return;
+      }
+      if (confirmationText !== 'RESTAURAR') {
+        res.status(400).json({
+          error: 'Confirmación requerida: escribe RESTAURAR para ejecutar una recuperación segura.',
+        });
+        return;
+      }
+
+      try {
+        const result = restoreDatabaseBackupSafely(fileName, req.authUser?.id || 'usr-owner');
+        res.json({
+          ok: true,
+          ...result,
+          backups: listDatabaseBackups(),
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'No fue posible restaurar la copia.';
+        res.status(400).json({ ok: false, error: msg });
+      }
+    }
+  );
+
+  app.get(
+    '/api/owner/integration-logs',
+    requireOwnerOnly,
+    (_req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      res.json({ logs: db.integrationLogs || [] });
+    }
+  );
+
   // Admin / Owner Moderation for Feed / Reels Reports
   app.put(
     '/api/admin/feed-reports/:id',
@@ -7267,16 +9795,767 @@ async function startServer() {
     }
   );
 
+  // 8. Inter-User Reporting, Moderation Investigation & Owner Sanctions
+  const VALID_USER_REPORT_REASONS: UserReportReason[] = [
+    'estafa_o_fraude',
+    'incumplimiento_servicio',
+    'comportamiento_abusivo',
+    'suplantacion_identidad',
+    'contenido_prohibido',
+    'spam_o_publicidad',
+    'otro',
+  ];
+
+  const VALID_USER_REPORT_STATUSES: UserReportStatus[] = [
+    'pendiente_revision',
+    'en_investigacion',
+    'resuelto',
+    'desestimado',
+  ];
+
+  const VALID_USER_RESTRICTIONS: UserFeatureRestriction[] = [
+    'publicar_feed',
+    'vender_productos',
+    'enviar_mensajes',
+    'retirar_fondos',
+  ];
+
+  app.post('/api/reports/users', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const reporter = req.authUser!;
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    const reportedUserId =
+      typeof body.reportedUserId === 'string' ? body.reportedUserId.trim() : '';
+    const reason = VALID_USER_REPORT_REASONS.includes(body.reason as UserReportReason)
+      ? (body.reason as UserReportReason)
+      : 'otro';
+    const description =
+      typeof body.description === 'string' ? body.description.trim().slice(0, 2000) : '';
+    const relatedOrderNumber =
+      typeof body.relatedOrderNumber === 'string'
+        ? body.relatedOrderNumber.trim().slice(0, 60)
+        : '';
+    const evidenceText =
+      typeof body.evidenceText === 'string' ? body.evidenceText.trim().slice(0, 1500) : '';
+
+    if (!reportedUserId) {
+      res.status(400).json({ error: 'Usuario reportado no especificado.' });
+      return;
+    }
+    if (reportedUserId === reporter.id) {
+      res.status(400).json({ error: 'No puedes reportar tu propia cuenta.' });
+      return;
+    }
+    if (description.length < 15) {
+      res.status(400).json({
+        error: 'Describe los hechos con al menos 15 caracteres para poder investigar el reporte.',
+      });
+      return;
+    }
+
+    const reportedUser = db.users.find((u) => u.id === reportedUserId);
+    if (!reportedUser) {
+      res.status(404).json({ error: 'El usuario reportado no existe.' });
+      return;
+    }
+    const reportedVendor = db.vendors.find((v) => v.userId === reportedUser.id);
+    if (
+      reportedUser.role === 'OWNER' ||
+      reportedUser.id === 'usr-owner' ||
+      reportedVendor?.isOwnerAccount
+    ) {
+      res.status(403).json({
+        error: 'La cuenta del propietario (OWNER) está protegida y no puede ser reportada.',
+      });
+      return;
+    }
+
+    const rawAttachments = Array.isArray(body.evidenceAttachments)
+      ? body.evidenceAttachments.slice(0, 3)
+      : [];
+    const evidenceAttachments: UserReport['evidenceAttachments'] = [];
+    for (let i = 0; i < rawAttachments.length; i += 1) {
+      const item = rawAttachments[i];
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const dataUrl = sanitizeImageInput(
+        typeof obj.dataUrl === 'string' ? obj.dataUrl : undefined
+      );
+      if (
+        !dataUrl ||
+        (!dataUrl.startsWith('data:image/') && !dataUrl.startsWith('/api/feed/media/'))
+      ) {
+        res.status(400).json({
+          error: 'Las evidencias adjuntas deben ser imágenes PNG, JPG o WEBP válidas.',
+        });
+        return;
+      }
+      evidenceAttachments.push({
+        id: `ev-${Date.now()}-${i}`,
+        fileName:
+          typeof obj.fileName === 'string' && obj.fileName.trim()
+            ? obj.fileName.trim().slice(0, 80)
+            : `evidencia-${i + 1}.png`,
+        mimeType:
+          typeof obj.mimeType === 'string' && obj.mimeType.startsWith('image/')
+            ? obj.mimeType
+            : 'image/png',
+        dataUrl,
+      });
+    }
+
+    if (!Array.isArray(db.userReports)) db.userReports = [];
+    // Anti-spam throttle: prevent exact duplicate report within 2 minutes
+    const twoMinAgo = Date.now() - 2 * 60 * 1000;
+    const recentDuplicate = db.userReports.find(
+      (r) =>
+        r.reporterUserId === reporter.id &&
+        r.reportedUserId === reportedUser.id &&
+        r.status === 'pendiente_revision' &&
+        Date.parse(r.createdAt) > twoMinAgo
+    );
+    if (recentDuplicate) {
+      res.status(429).json({
+        error: 'Ya enviaste un reporte reciente sobre esta cuenta. Espera unos minutos antes de enviar otro.',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const report: UserReport = {
+      id: `urep-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      reporterUserId: reporter.id,
+      reporterName: reporter.name,
+      reporterAlias: reporter.artistAlias || reporter.name,
+      reporterEmail: reporter.email,
+      reportedUserId: reportedUser.id,
+      reportedName: reportedUser.name,
+      reportedAlias: reportedUser.artistAlias || reportedUser.name,
+      reportedEmail: reportedUser.email,
+      reportedRole: reportedUser.role,
+      reason,
+      description,
+      relatedOrderNumber: relatedOrderNumber || undefined,
+      evidenceText: evidenceText || undefined,
+      evidenceAttachments,
+      status: 'pendiente_revision',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    // IMPORTANT SAFETY RULE: Reports NEVER auto-suspend or auto-delete accounts.
+    // All reports go strictly to human OWNER/Admin investigation queue.
+    db.userReports.unshift(report);
+
+    pushSystemNotification(db, {
+      targetUserId: reporter.id,
+      type: 'report_received',
+      actorAlias: 'Moderación · Sound Lab Beats',
+      title: 'Reporte recibido en revisión',
+      message: `Recibimos tu reporte #${report.id.slice(-6)} sobre ${report.reportedAlias}. Tu identidad se mantiene confidencial mientras revisamos el caso.`,
+      reportId: report.id,
+      targetSection: 'mi-cuenta',
+    });
+
+    const ownerUser = db.users.find((u) => u.role === 'OWNER');
+    if (ownerUser && ownerUser.id !== reporter.id) {
+      pushSystemNotification(db, {
+        targetUserId: ownerUser.id,
+        type: 'new_user_report',
+        actorUserId: reporter.id,
+        actorAlias: `${reporter.artistAlias || reporter.name} reportó a ${report.reportedAlias}`,
+        title: 'Nuevo reporte de usuario pendiente',
+        message: `Motivo: ${reason}. Revisa el caso en Panel de Propietario → Reportes de usuarios.`,
+        reportId: report.id,
+        targetSection: 'admin',
+      });
+    }
+
+    appendAuditLog(db, {
+      actorId: reporter.id,
+      actorRole: reporter.role,
+      action: 'crear_reporte_usuario',
+      targetType: 'user_report',
+      targetId: report.id,
+      summary: `${reporter.artistAlias || reporter.email} reportó a ${reportedUser.artistAlias || reportedUser.email} (${reason}). Pendiente de revisión humana.`,
+    });
+    saveDb(db);
+
+    if (ownerUser && getSmtpStatus(db).configured) {
+      void dispatchPlatformEmail({
+        db,
+        recipient: ownerUser.email,
+        eventType: 'nuevo_reporte_usuario',
+        category: 'seguridad',
+        subject: `Nuevo reporte de usuario (${report.reportedAlias}) · Sound Lab Beats`,
+        title: 'Nuevo reporte de usuario para revisión',
+        greeting: `Hola ${ownerUser.artistAlias},`,
+        paragraphs: [
+          `El usuario ${report.reporterAlias} (${report.reporterEmail}) envió un reporte sobre ${report.reportedAlias} (${report.reportedEmail}).`,
+          `Motivo: ${reason}. Descripción: "${description.slice(0, 240)}"`,
+          'Ingresa a Administración → Reportes de usuarios para investigar y decidir cualquier medida.',
+        ],
+      }).catch(() => {});
+    }
+
+    res.status(201).json({
+      ok: true,
+      report: {
+        id: report.id,
+        reportedUserId: report.reportedUserId,
+        reportedAlias: report.reportedAlias,
+        reason: report.reason,
+        status: report.status,
+        createdAt: report.createdAt,
+      },
+    });
+  });
+
+  app.get('/api/reports/users/mine', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getDb();
+    const uid = req.authUser!.id;
+    const reports = (db.userReports || [])
+      .filter((r) => r.reporterUserId === uid)
+      .map((r) => ({
+        id: r.id,
+        reportedUserId: r.reportedUserId,
+        reportedAlias: r.reportedAlias,
+        reason: r.reason,
+        description: r.description,
+        status: r.status,
+        resolutionSummary: r.resolutionSummary,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      }));
+    res.json({ reports });
+  });
+
+  app.put(
+    '/api/admin/user-reports/:id',
+    requireOwnerOrAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      if (!Array.isArray(db.userReports)) db.userReports = [];
+      const report = db.userReports.find((r) => r.id === req.params.id);
+      if (!report) {
+        res.status(404).json({ error: 'Reporte de usuario no encontrado.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const prevStatus = report.status;
+      if (
+        typeof body.status === 'string' &&
+        VALID_USER_REPORT_STATUSES.includes(body.status as UserReportStatus)
+      ) {
+        report.status = body.status as UserReportStatus;
+      }
+      if (typeof body.adminNotes === 'string') {
+        report.adminNotes = body.adminNotes.trim().slice(0, 1500);
+      }
+      if (typeof body.resolutionSummary === 'string') {
+        report.resolutionSummary = body.resolutionSummary.trim().slice(0, 800);
+      }
+      report.reviewedBy = req.authUser?.artistAlias || req.authUser?.id;
+      report.reviewedAt = new Date().toISOString();
+      report.updatedAt = report.reviewedAt;
+
+      if (prevStatus !== report.status) {
+        const statusHuman =
+          report.status === 'en_investigacion'
+            ? 'En investigación'
+            : report.status === 'resuelto'
+            ? 'Resuelto'
+            : report.status === 'desestimado'
+            ? 'Desestimado'
+            : 'Pendiente de revisión';
+
+        pushSystemNotification(db, {
+          targetUserId: report.reporterUserId,
+          type: 'report_update',
+          actorAlias: 'Moderación · Sound Lab Beats',
+          title: `Actualización de tu reporte (${statusHuman})`,
+          message: `Tu reporte sobre ${report.reportedAlias} pasó a estado "${statusHuman}".${
+            report.resolutionSummary ? ` Nota: ${report.resolutionSummary}` : ''
+          }`,
+          reportId: report.id,
+          targetSection: 'mi-cuenta',
+        });
+      }
+
+      appendAuditLog(db, {
+        actorId: req.authUser?.id || 'OWNER',
+        actorRole: req.authUser?.role || 'OWNER',
+        action: 'actualizar_reporte_usuario',
+        targetType: 'user_report',
+        targetId: report.id,
+        summary: `Reporte ${report.id} sobre ${report.reportedAlias}: estado=${report.status}.`,
+      });
+      saveDb(db);
+      res.json({ report, userReports: db.userReports });
+    }
+  );
+
+  app.put(
+    '/api/admin/users/:id/verifications',
+    requireOwnerOnly,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const user = db.users.find((u) => u.id === req.params.id);
+      if (!user) {
+        res.status(404).json({ error: 'Usuario no encontrado.' });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      if (typeof body.emailVerified === 'boolean') {
+        user.emailVerified = body.emailVerified;
+      }
+      if (typeof body.phoneVerified === 'boolean') {
+        user.phoneVerified = body.phoneVerified;
+      }
+      if (
+        body.identityVerificationStatus === 'no_verificado' ||
+        body.identityVerificationStatus === 'pendiente' ||
+        body.identityVerificationStatus === 'verificado'
+      ) {
+        user.identityVerificationStatus = body.identityVerificationStatus;
+        const linkedVendor = db.vendors.find((v) => v.userId === user.id);
+        if (linkedVendor) {
+          linkedVendor.identityVerificationStatus = body.identityVerificationStatus;
+        }
+      }
+      if (body.accountProfileType === 'comprador' || body.accountProfileType === 'artista') {
+        user.accountProfileType = body.accountProfileType;
+      }
+
+      appendAuditLog(db, {
+        actorId: req.authUser?.id || 'OWNER',
+        actorRole: req.authUser?.role || 'OWNER',
+        action: 'gestionar_verificacion_usuario',
+        targetType: 'user',
+        targetId: user.id,
+        summary: `Verificaciones actualizadas para ${user.artistAlias || user.email}: email=${Boolean(
+          user.emailVerified
+        )}, phone=${Boolean(user.phoneVerified)}, identidad=${user.identityVerificationStatus}.`,
+      });
+      saveDb(db);
+      res.json({ user: sanitizeUserResponse(user, db) });
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:id/sanction',
+    requireOwnerOnly,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const targetUser = db.users.find((u) => u.id === req.params.id);
+      if (!targetUser) {
+        res.status(404).json({ error: 'Usuario no encontrado.' });
+        return;
+      }
+      if (targetUser.role === 'OWNER') {
+        res.status(403).json({
+          error: 'La cuenta exclusiva del propietario (OWNER) está protegida contra sanciones.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const type = body.type as UserSanctionType;
+      const allowedTypes: UserSanctionType[] = [
+        'advertencia',
+        'suspension_temporal',
+        'restringir_funciones',
+        'reactivar',
+        'bloqueo_permanente',
+      ];
+      if (!allowedTypes.includes(type)) {
+        res.status(400).json({ error: 'Tipo de medida administrativa inválido.' });
+        return;
+      }
+
+      const reason =
+        typeof body.reason === 'string' ? body.reason.trim().slice(0, 600) : '';
+      const details =
+        typeof body.details === 'string' ? body.details.trim().slice(0, 1000) : '';
+      const relatedReportId =
+        typeof body.relatedReportId === 'string' ? body.relatedReportId.trim() : undefined;
+
+      if (reason.length < 5) {
+        res.status(400).json({
+          error: 'Debes indicar un motivo administrativo claro (mínimo 5 caracteres).',
+        });
+        return;
+      }
+
+      if (!Array.isArray(db.userSanctions)) db.userSanctions = [];
+      const linkedVendor = db.vendors.find((v) => v.userId === targetUser.id);
+      const nowIso = new Date().toISOString();
+      let durationDays: number | undefined;
+      let suspendedUntil: string | null = null;
+      let appliedRestrictions: UserFeatureRestriction[] | undefined;
+
+      if (type === 'advertencia') {
+        targetUser.warningsCount = Number(targetUser.warningsCount || 0) + 1;
+        targetUser.lastWarningMessage = reason;
+        pushSystemNotification(db, {
+          targetUserId: targetUser.id,
+          type: 'account_warning',
+          actorAlias: 'Administración · Sound Lab Beats',
+          title: 'Advertencia formal en tu cuenta',
+          message: `Motivo: ${reason}.${details ? ` ${details}` : ''}`,
+          targetSection: 'mi-cuenta',
+        });
+      } else if (type === 'suspension_temporal') {
+        durationDays = Math.max(1, Math.min(365, Math.round(Number(body.durationDays) || 7)));
+        suspendedUntil = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
+        targetUser.status = 'suspendido';
+        targetUser.suspendedUntil = suspendedUntil;
+        targetUser.suspensionReason = reason;
+        targetUser.tokenVersion = (targetUser.tokenVersion ?? 1) + 1;
+        targetUser.sessions = [];
+        if (linkedVendor) {
+          linkedVendor.status = 'suspendido';
+        }
+      } else if (type === 'restringir_funciones') {
+        const incoming = Array.isArray(body.restrictedFeatures)
+          ? body.restrictedFeatures.filter((f): f is UserFeatureRestriction =>
+              VALID_USER_RESTRICTIONS.includes(f as UserFeatureRestriction)
+            )
+          : [];
+        targetUser.restrictedFeatures = incoming;
+        appliedRestrictions = incoming;
+        pushSystemNotification(db, {
+          targetUserId: targetUser.id,
+          type: 'account_restriction',
+          actorAlias: 'Administración · Sound Lab Beats',
+          title:
+            incoming.length > 0
+              ? 'Actualización de restricciones en tu cuenta'
+              : 'Restricciones de funciones levantadas',
+          message:
+            incoming.length > 0
+              ? `Se restringieron funciones (${incoming.join(', ')}). Motivo: ${reason}.`
+              : `Se levantaron las restricciones de funciones de tu cuenta. Nota: ${reason}.`,
+          targetSection: 'mi-cuenta',
+        });
+      } else if (type === 'reactivar') {
+        targetUser.status = 'activo';
+        targetUser.suspendedUntil = null;
+        targetUser.suspensionReason = null;
+        targetUser.restrictedFeatures = [];
+        if (linkedVendor && linkedVendor.status === 'suspendido') {
+          linkedVendor.status = 'aprobado';
+        }
+        pushSystemNotification(db, {
+          targetUserId: targetUser.id,
+          type: 'account_reactivated',
+          actorAlias: 'Administración · Sound Lab Beats',
+          title: 'Cuenta reactivada',
+          message: `Tu cuenta fue reactivada por el propietario. Nota: ${reason}.`,
+          targetSection: 'mi-cuenta',
+        });
+      } else if (type === 'bloqueo_permanente') {
+        targetUser.status = 'bloqueado';
+        targetUser.suspendedUntil = null;
+        targetUser.suspensionReason = reason;
+        targetUser.tokenVersion = (targetUser.tokenVersion ?? 1) + 1;
+        targetUser.sessions = [];
+        if (linkedVendor) {
+          linkedVendor.status = 'suspendido';
+        }
+      }
+
+      const sanction: UserSanctionAction = {
+        id: `sanc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        targetUserId: targetUser.id,
+        targetAlias: targetUser.artistAlias || targetUser.name,
+        targetEmail: targetUser.email,
+        type,
+        reason,
+        details: details || undefined,
+        durationDays,
+        suspendedUntil,
+        restrictedFeatures: appliedRestrictions,
+        relatedReportId,
+        actorUserId: req.authUser?.id || 'OWNER',
+        actorAlias: req.authUser?.artistAlias || 'OWNER',
+        createdAt: nowIso,
+      };
+      db.userSanctions.unshift(sanction);
+
+      if (relatedReportId && Array.isArray(db.userReports)) {
+        const rep = db.userReports.find((r) => r.id === relatedReportId);
+        if (rep && rep.status === 'pendiente_revision') {
+          rep.status = 'en_investigacion';
+          rep.updatedAt = nowIso;
+        }
+      }
+
+      appendAuditLog(db, {
+        actorId: req.authUser?.id || 'OWNER',
+        actorRole: req.authUser?.role || 'OWNER',
+        action: `sancion_usuario_${type}`,
+        targetType: 'user',
+        targetId: targetUser.id,
+        summary: `Medida "${type}" aplicada a ${targetUser.artistAlias || targetUser.email}. Motivo: ${reason}${
+          durationDays ? ` (${durationDays} días)` : ''
+        }.`,
+      });
+      saveDb(db);
+
+      // Dispatch email notification without revealing any reporter identity
+      if (getSmtpStatus(db).configured) {
+        const subjectMap: Record<UserSanctionType, string> = {
+          advertencia: 'Aviso administrativo sobre tu cuenta · Sound Lab Beats',
+          suspension_temporal: 'Suspensión temporal de tu cuenta · Sound Lab Beats',
+          restringir_funciones: 'Restricción de funciones en tu cuenta · Sound Lab Beats',
+          reactivar: 'Cuenta reactivada · Sound Lab Beats',
+          bloqueo_permanente: 'Bloqueo definitivo de cuenta · Sound Lab Beats',
+          eliminacion_definitiva: 'Cuenta eliminada · Sound Lab Beats',
+        };
+        void dispatchPlatformEmail({
+          db,
+          recipient: targetUser.email,
+          eventType: `moderacion_${type}`,
+          category: 'seguridad',
+          subject: subjectMap[type],
+          title: subjectMap[type].replace(' · Sound Lab Beats', ''),
+          greeting: `Hola ${targetUser.artistAlias || targetUser.name},`,
+          paragraphs: [
+            `Se registró la siguiente decisión administrativa en tu cuenta: ${reason}.`,
+            details || 'Si consideras que se trata de un error, puedes comunicarte con soporte oficial.',
+          ],
+          userForPreferences: targetUser,
+        }).catch(() => {});
+      }
+
+      res.json({
+        ok: true,
+        sanction,
+        user: sanitizeUserResponse(targetUser, db),
+        vendor: sanitizeVendorResponse(linkedVendor, db, targetUser),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/users/:id',
+    requireOwnerOnly,
+    (req: AuthenticatedRequest, res: Response) => {
+      const db = getDb();
+      const targetUser = db.users.find((u) => u.id === req.params.id);
+      if (!targetUser) {
+        res.status(404).json({ error: 'Usuario no encontrado.' });
+        return;
+      }
+      if (targetUser.role === 'OWNER') {
+        res.status(403).json({
+          error: 'La cuenta exclusiva del propietario (OWNER) no puede ser eliminada.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const confirmationText =
+        typeof body.confirmationText === 'string' ? body.confirmationText.trim() : '';
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 600) : '';
+
+      if (confirmationText !== 'ELIMINAR') {
+        res.status(400).json({
+          error: 'Debes confirmar explícitamente escribiendo ELIMINAR para eliminar la cuenta definitivamente.',
+        });
+        return;
+      }
+      if (reason.length < 5) {
+        res.status(400).json({
+          error: 'Debes proporcionar un motivo administrativo válido para la eliminación definitiva.',
+        });
+        return;
+      }
+
+      // Safety guard: never allow deleting last non-owner if somehow zero users would remain
+      if (db.users.length <= 1) {
+        res.status(409).json({
+          error: 'Operación bloqueada por protección mínima de integridad de usuarios.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const emailHash = crypto
+        .createHash('sha256')
+        .update(targetUser.email.toLowerCase())
+        .digest('hex')
+        .slice(0, 24);
+      const relatedReportsCount = (db.userReports || []).filter(
+        (r) => r.reportedUserId === targetUser.id
+      ).length;
+
+      if (!Array.isArray(db.deletedAccountsArchive)) db.deletedAccountsArchive = [];
+      db.deletedAccountsArchive.unshift({
+        id: targetUser.id,
+        emailHash,
+        artistAlias: targetUser.artistAlias || targetUser.name,
+        role: targetUser.role,
+        joinedAt: targetUser.joinedAt,
+        deletedAt: nowIso,
+        reason,
+        deletedBy: req.authUser?.id || 'OWNER',
+        relatedReportsCount,
+      });
+
+      if (!Array.isArray(db.userSanctions)) db.userSanctions = [];
+      db.userSanctions.unshift({
+        id: `sanc-del-${Date.now()}`,
+        targetUserId: targetUser.id,
+        targetAlias: targetUser.artistAlias || targetUser.name,
+        targetEmail: targetUser.email,
+        type: 'eliminacion_definitiva',
+        reason,
+        actorUserId: req.authUser?.id || 'OWNER',
+        actorAlias: req.authUser?.artistAlias || 'OWNER',
+        createdAt: nowIso,
+      });
+
+      // Remove user & linked vendor storefront/follows while preserving auditLogs, userReports & userSanctions for legal traceability
+      const linkedVendor = db.vendors.find((v) => v.userId === targetUser.id);
+      db.users = db.users.filter((u) => u.id !== targetUser.id);
+      if (linkedVendor && !linkedVendor.isOwnerAccount) {
+        db.vendors = db.vendors.filter((v) => v.id !== linkedVendor.id);
+        db.products = db.products.filter((p) => p.producerId !== linkedVendor.id);
+      }
+      db.follows = (db.follows || []).filter(
+        (f) =>
+          f.followerUserId !== targetUser.id &&
+          f.targetUserId !== targetUser.id &&
+          (!linkedVendor || f.targetVendorId !== linkedVendor.id)
+      );
+      db.notifications = (db.notifications || []).filter(
+        (n) => n.userId !== targetUser.id
+      );
+
+      appendAuditLog(db, {
+        actorId: req.authUser?.id || 'OWNER',
+        actorRole: req.authUser?.role || 'OWNER',
+        action: 'eliminacion_definitiva_usuario',
+        targetType: 'user',
+        targetId: targetUser.id,
+        summary: `Cuenta eliminada definitivamente por OWNER (${targetUser.artistAlias || targetUser.name} · ${targetUser.email}). Motivo: ${reason}. Registro de auditoría preservado.`,
+      });
+      saveDb(db, { authorizedAccountDeletionUserId: targetUser.id });
+      res.json({ ok: true, deletedUserId: targetUser.id });
+    }
+  );
+
   // Explicit 404 for any unmatched /api/* route before SPA HTML fallback
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'Endpoint API no encontrado.' });
   });
 
+  const PORT = 3000;
+  const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 30 * 60 * 1000; // Allow extended uploads and media streaming across mobile/desktop connections
+  httpServer.on('clientError', (_err, socket) => {
+    if (socket.writable && !socket.destroyed) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    }
+  });
+  httpServer.on('error', (err) => {
+    console.error('HTTP Server error:', err);
+  });
+
   // Vite Middleware (dev) or static dist/ (production)
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const wsStabilizerPlugin: VitePlugin = {
+      name: 'soundlab-ws-stabilizer',
+      apply: 'serve',
+      transform(code, id) {
+        const normalizedId = id.replace(/\\/g, '/');
+        if (!normalizedId.endsWith('vite/dist/client/client.mjs')) {
+          return null;
+        }
+        let patched = code;
+        if (hmrDisabled) {
+          patched = patched
+            .replace(
+              'console.debug("[vite] connecting...");',
+              '/* [soundlab] HMR disabled in environment */'
+            )
+            .replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              'Promise.resolve(); /* [soundlab] HMR WebSocket bypassed cleanly */'
+            );
+          return patched;
+        }
+
+        // Catch WebSocket connection rejections cleanly, prevent duplicate connections, and limit retries
+        patched = patched
+          .replace(
+            'console.error(`[vite] failed to connect to websocket (${e}). `);',
+            'console.debug(`[vite] WebSocket no disponible temporalmente (${e?.message || e}).`);'
+          )
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            `(() => {
+  if (globalThis.__soundlabHmrBootstrapped) return;
+  globalThis.__soundlabHmrBootstrapped = true;
+  const maxRetries = 3;
+  let attempts = 0;
+  let connecting = false;
+  const connectWithRetry = () => {
+    if (connecting) return;
+    connecting = true;
+    Promise.resolve()
+      .then(() => transport.connect(createHMRHandler(handleMessage)))
+      .then(() => {
+        attempts = 0;
+        connecting = false;
+      })
+      .catch((err) => {
+        attempts += 1;
+        connecting = false;
+        if (attempts <= maxRetries) {
+          const delayMs = 1500 * Math.pow(2, attempts - 1);
+          console.debug(\`[vite] Reintentando WebSocket (\${attempts}/\${maxRetries}) en \${delayMs}ms:\`, err?.message || err);
+          setTimeout(connectWithRetry, delayMs);
+        } else {
+          console.debug("[vite] WebSocket HMR detenido tras máximo de reintentos; la app sigue operando sin HMR.");
+        }
+      });
+  };
+  connectWithRetry();
+})();`
+          )
+          .replace(
+            'await waitForSuccessfulPing(url.href);\n\t\t\t\t\tlocation.reload();',
+            `let pingRetries = 0;
+          while (pingRetries < 3) {
+            pingRetries += 1;
+            try {
+              const ok = await fetch(url.href, { headers: { Accept: "text/x-vite-ping" } }).then((r) => r.ok).catch(() => false);
+              if (ok) {
+                location.reload();
+                break;
+              }
+            } catch {}
+            await new Promise((r) => setTimeout(r, 2000 * pingRetries));
+          }`
+          );
+        return patched;
+      },
+    };
+
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      plugins: [wsStabilizerPlugin],
+      server: {
+        middlewareMode: true,
+        ws: hmrDisabled ? false : { server: httpServer },
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -7288,11 +10567,14 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Sound Lab Beats server running on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Sound Lab Beats] Unhandled Rejection:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start Sound Lab Beats server:', err);
